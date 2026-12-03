@@ -1,0 +1,267 @@
+import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import {
+  appendDurably,
+  replaceDurably,
+  encodeFrame,
+  decodeFramesWithLength,
+  truncateDurably,
+} from "./persistence.js";
+import { ActionProgress } from "./action-progress.js";
+import type {
+  TelegramUpdate,
+  BotHandler,
+  BotContext,
+  Metrics,
+  UpdateMiddleware,
+} from "./types.js";
+
+type Entry = { id: string; update: TelegramUpdate; attempts: number };
+const defaultMetrics = (): Metrics => ({
+  received: 0,
+  processed: 0,
+  failed: 0,
+  retried: 0,
+  deadLettered: 0,
+  queueDepth: 0,
+  telegramRequests: 0,
+  telegramErrors: 0,
+});
+
+export class DurableQueue {
+  private readonly items: Entry[] = [];
+  private readonly replayBacklog: Entry[] = [];
+  private readonly durable = new Map<string, Entry>();
+  private readonly updateIds = new Set<number>();
+  private readonly waiters = new Set<() => void>();
+  private running = false;
+  private inFlight = 0;
+  private replayed = false;
+  private persistence = Promise.resolve();
+  private readonly actionProgress?: ActionProgress;
+
+  constructor(
+    private readonly capacity: number,
+    private readonly handler: BotHandler,
+    private readonly context: BotContext,
+    private readonly opts: {
+      spoolPath?: string;
+      deadLetterPath?: string;
+      maxRetries?: number;
+      baseDelayMs?: number;
+      middleware?: UpdateMiddleware;
+    } = {},
+    private readonly metrics: Metrics = defaultMetrics(),
+  ) {
+    this.actionProgress = opts.spoolPath
+      ? new ActionProgress(`${opts.spoolPath}.actions.bin`)
+      : undefined;
+  }
+  get stats(): Metrics {
+    return this.metrics;
+  }
+
+  async replay(): Promise<void> {
+    if (this.replayed || !this.opts.spoolPath) return;
+    this.replayed = true;
+    try {
+      const data = await readFile(this.opts.spoolPath);
+      let records: Partial<Entry>[];
+      if (data.length && data.subarray(0, 4).toString() !== "LLPB") {
+        throw new Error(
+          "legacy JSON queue spool detected; back it up and migrate explicitly before replay",
+        );
+      }
+      const recovered = decodeFramesWithLength<Partial<Entry>>(data, true);
+      records = recovered.values;
+      if (recovered.validBytes < data.length)
+        await truncateDurably(this.opts.spoolPath, recovered.validBytes);
+      for (const parsed of records) {
+        const entry: Entry = {
+          id: parsed.id ?? `replay-${randomUUID()}`,
+          update: parsed.update as TelegramUpdate,
+          attempts: parsed.attempts ?? 0,
+        };
+        this.durable.set(entry.id, entry);
+        if (Number.isSafeInteger(entry.update?.update_id))
+          this.updateIds.add(entry.update.update_id);
+        this.replayBacklog.push(entry);
+      }
+      this.fillFromReplay();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    this.updateDepth();
+  }
+
+  async push(update: TelegramUpdate): Promise<boolean> {
+    if (!Number.isSafeInteger(update?.update_id) || update.update_id < 0)
+      return false;
+    if (this.updateIds.has(update.update_id)) return true;
+    if (
+      this.items.length + this.replayBacklog.length + this.inFlight >=
+      this.capacity
+    )
+      return false;
+    this.updateIds.add(update.update_id);
+    while (this.updateIds.size > 100_000)
+      this.updateIds.delete(this.updateIds.values().next().value!);
+    const entry: Entry = {
+      id: `update-${randomUUID()}`,
+      update,
+      attempts: 0,
+    };
+    if (this.opts.spoolPath)
+      try {
+        await this.enqueuePersistence(async () => {
+          await appendDurably(this.opts.spoolPath!, encodeFrame(entry));
+          this.durable.set(entry.id, entry);
+        });
+      } catch (error) {
+        this.updateIds.delete(update.update_id);
+        throw error;
+      }
+    else this.durable.set(entry.id, entry);
+    this.items.push(entry);
+    this.metrics.received++;
+    this.updateDepth();
+    this.wakeAll();
+    return true;
+  }
+
+  start(workers: number): void {
+    if (this.running) return;
+    this.running = true;
+    for (let i = 0; i < Math.max(1, Math.min(9, workers)); i++)
+      void this.worker();
+  }
+  async stop(): Promise<void> {
+    this.running = false;
+    this.wakeAll();
+    while (this.inFlight)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    await this.persistence;
+  }
+
+  private async worker(): Promise<void> {
+    while (this.running || this.items.length || this.replayBacklog.length) {
+      this.fillFromReplay();
+      const entry = this.items.shift();
+      this.updateDepth();
+      if (!entry) {
+        await new Promise<void>((resolve) => this.waiters.add(resolve));
+        continue;
+      }
+      this.inFlight++;
+      try {
+        const decision = await this.opts.middleware?.(
+          entry.update,
+          this.context,
+        );
+        const allowed =
+          typeof decision === "boolean" ? decision : decision?.allow !== false;
+        const admittedUpdate =
+          typeof decision === "object" && decision !== null && decision.update
+            ? decision.update
+            : entry.update;
+        if (admittedUpdate.update_id !== entry.update.update_id)
+          throw new Error("update middleware must preserve update_id");
+        const tags =
+          typeof decision === "object" && decision !== null
+            ? decision.tags
+                ?.slice(0, 16)
+                .map((tag) => String(tag).slice(0, 64))
+                .filter(Boolean)
+            : undefined;
+        if (allowed)
+          await this.handler(admittedUpdate, {
+            ...this.context,
+            runActionBatch: this.actionProgress
+              ? (_updateId, actions) =>
+                  this.actionProgress!.run(
+                    entry.update.update_id,
+                    actions,
+                    this.context.api,
+                  )
+              : undefined,
+            middlewareTags: tags ? Object.freeze(tags) : undefined,
+          });
+        this.metrics.processed++;
+        await this.acknowledge(entry);
+      } catch (error) {
+        this.metrics.failed++;
+        entry.attempts++;
+        const max = this.opts.maxRetries ?? 8;
+        if (entry.attempts <= max && this.running) {
+          this.metrics.retried++;
+          await new Promise((resolve) =>
+            setTimeout(
+              resolve,
+              (this.opts.baseDelayMs ?? 250) *
+                2 ** Math.min(entry.attempts - 1, 6),
+            ),
+          );
+          if (!this.running) {
+            this.items.unshift(entry);
+            return;
+          }
+          this.items.unshift(entry);
+        } else if (!this.running) {
+          // Shutdown is not a processing failure: retain the durable entry for replay.
+          this.items.unshift(entry);
+          return;
+        } else {
+          this.metrics.deadLettered++;
+          if (this.opts.deadLetterPath)
+            await this.enqueuePersistence(() =>
+              appendDurably(
+                this.opts.deadLetterPath!,
+                encodeFrame({ ...entry, error: String(error) }),
+              ),
+            );
+          await this.acknowledge(entry);
+        }
+      } finally {
+        this.inFlight--;
+        this.updateDepth();
+        this.wakeAll();
+      }
+    }
+  }
+
+  private fillFromReplay(): void {
+    while (this.items.length < this.capacity && this.replayBacklog.length)
+      this.items.push(this.replayBacklog.shift()!);
+    this.updateDepth();
+  }
+  private async acknowledge(entry: Entry): Promise<void> {
+    if (!this.opts.spoolPath) {
+      this.durable.delete(entry.id);
+      await this.actionProgress?.ack(entry.update.update_id);
+      return;
+    }
+    await this.enqueuePersistence(async () => {
+      const remaining = [...this.durable.values()].filter(
+        (value) => value.id !== entry.id,
+      );
+      const content = Buffer.concat(
+        remaining.map((value) => encodeFrame(value)),
+      );
+      await replaceDurably(this.opts.spoolPath!, content);
+      this.durable.delete(entry.id);
+    });
+    await this.actionProgress?.ack(entry.update.update_id);
+  }
+  private enqueuePersistence(operation: () => Promise<void>): Promise<void> {
+    this.persistence = this.persistence.then(operation, operation);
+    return this.persistence;
+  }
+  private updateDepth(): void {
+    this.metrics.queueDepth =
+      this.items.length + this.replayBacklog.length + this.inFlight;
+  }
+  private wakeAll(): void {
+    for (const wake of this.waiters) wake();
+    this.waiters.clear();
+  }
+}

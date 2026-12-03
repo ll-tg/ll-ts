@@ -1,0 +1,41 @@
+{
+  "name": "lazygram",
+  "private": true,
+  "version": "0.3.3",
+  "description": "Lazygram TypeScript Telegram bot framework and runtime.",
+  "type": "module",
+  "bin": {
+    "ll-ts": "./dist/src/cli.js"
+  },
+  "exports": {
+    ".": "./dist/src/index.js"
+  },
+  "files": [
+    "dist",
+    "examples",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test dist/test/conformance.test.js",
+    "format": "prettier --write \"**/*.{ts,md,json}\"",
+    "lint": "prettier --check \"src/**/*.ts\" \"test/**/*.ts\" examples/echo.ts examples/native-shortest-syntax.ts \"*.md\" \"docs/**/*.md\"",
+    "check:docs": "node --input-type=module -e \"import { readdir } from 'node:fs/promises'; const files = [...await readdir('examples'), ...await readdir('docs')]; if (!files.length) throw new Error('documentation/example directories are empty'); console.log('checked', files.length, 'documentation/example entries')\"",
+    "start": "node dist/src/cli.js",
+    "main": "node dist/src/cli.js examples/main.ts",
+    "bot": "node dist/src/cli.js examples/bot.ts",
+    "check": "npm test && npm run lint && npm run check:docs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "prettier": "^3.0.0"
+  },
+  "dependencies": {
+    "typescript": "^5.6.0"
+  }
+}
