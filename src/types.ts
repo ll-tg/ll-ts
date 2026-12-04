@@ -99,6 +99,8 @@ export interface RuntimeConfig {
   queueCapacity: number;
   spoolPath?: string;
   deadLetterPath?: string;
+  /** Maximum durable dead-letter bytes; zero or omitted means unlimited. */
+  deadLetterMaxBytes?: number;
   /** Handler failures allowed before dead-lettering (default: 8). */
   maxRetries?: number;
   /** Initial exponential retry delay in milliseconds (default: 250). */

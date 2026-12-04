@@ -26,6 +26,10 @@ export function configFromEnv(
     queueCapacity: Number(env.LL_TS_QUEUE_CAPACITY ?? 1024),
     spoolPath: env.LL_TS_SPOOL_PATH,
     deadLetterPath: env.LL_TS_DLQ_PATH,
+    deadLetterMaxBytes:
+      env.LL_TS_DLQ_MAX_BYTES === undefined
+        ? undefined
+        : Number(env.LL_TS_DLQ_MAX_BYTES),
     maxRetries:
       env.LL_TS_MAX_RETRIES === undefined
         ? undefined
@@ -145,6 +149,8 @@ function mapCanonicalToml(
   }
   if (typeof runtime.dead_letter_path === "string")
     result.deadLetterPath = runtime.dead_letter_path;
+  if (typeof runtime.dead_letter_max_bytes === "number")
+    result.deadLetterMaxBytes = runtime.dead_letter_max_bytes;
   if (typeof runtime.max_retries === "number")
     result.maxRetries = runtime.max_retries;
   if (typeof runtime.retry_base_seconds === "number")
@@ -205,6 +211,19 @@ export function validateRuntimeConfig(config: RuntimeConfig): void {
       config.maxRetries > 1000)
   )
     throw new Error("maxRetries must be an integer from 0 through 1000");
+  if (
+    config.deadLetterMaxBytes !== undefined &&
+    (!Number.isSafeInteger(config.deadLetterMaxBytes) ||
+      config.deadLetterMaxBytes < 0 ||
+      config.deadLetterMaxBytes > 2_147_483_647)
+  )
+    throw new Error(
+      "deadLetterMaxBytes must be a safe integer from 0 through 2147483647",
+    );
+  if ((config.deadLetterMaxBytes ?? 0) > 0 && !config.deadLetterPath)
+    throw new Error(
+      "deadLetterPath is required when deadLetterMaxBytes is configured",
+    );
   if (
     config.retryBaseDelayMs !== undefined &&
     (!Number.isSafeInteger(config.retryBaseDelayMs) ||

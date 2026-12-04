@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import {
   appendDurably,
@@ -20,6 +20,7 @@ type Entry = {
   id: string;
   update: TelegramUpdate;
   attempts: number;
+  deadLetterError?: string;
   middlewareTags?: string[];
 };
 const defaultMetrics = (): Metrics => ({
@@ -64,6 +65,7 @@ export class DurableQueue {
     private readonly opts: {
       spoolPath?: string;
       deadLetterPath?: string;
+      maxDeadLetterBytes?: number;
       maxRetries?: number;
       baseDelayMs?: number;
       middleware?: UpdateMiddleware;
@@ -99,6 +101,9 @@ export class DurableQueue {
           id: parsed.id ?? `replay-${randomUUID()}`,
           update: parsed.update as TelegramUpdate,
           attempts: parsed.attempts ?? 0,
+          ...(typeof parsed.deadLetterError === "string"
+            ? { deadLetterError: parsed.deadLetterError }
+            : {}),
           ...(parsed.middlewareTags
             ? { middlewareTags: parsed.middlewareTags }
             : {}),
@@ -194,6 +199,20 @@ export class DurableQueue {
       this.inFlight++;
       this.updateDepth();
       try {
+        if (entry.deadLetterError !== undefined) {
+          try {
+            await this.appendDeadLetter(entry);
+            this.metrics.deadLettered++;
+            await this.acknowledge(entry);
+          } catch {
+            this.items.unshift(entry);
+            await new Promise((resolve) =>
+              setTimeout(resolve, this.opts.baseDelayMs ?? 250),
+            );
+            if (!this.running) return;
+          }
+          continue;
+        }
         const decision = await this.opts.middleware?.(
           entry.update,
           this.context,
@@ -251,15 +270,31 @@ export class DurableQueue {
           this.items.unshift(entry);
           return;
         } else {
-          this.metrics.deadLettered++;
-          if (this.opts.deadLetterPath)
-            await this.enqueuePersistence(() =>
-              appendDurably(
-                this.opts.deadLetterPath!,
-                encodeFrame({ ...entry, error: String(error) }),
-              ),
-            );
-          await this.acknowledge(entry);
+          if (!this.opts.deadLetterPath) {
+            this.metrics.deadLettered++;
+            await this.acknowledge(entry);
+          } else {
+            entry.deadLetterError = String(error);
+            try {
+              await this.persistDurableEntries();
+              await this.appendDeadLetter(entry);
+              this.metrics.deadLettered++;
+              await this.acknowledge(entry);
+            } catch {
+              // Preserve the original update and its pending-DLQ state; do not
+              // acknowledge it or run the user handler again on the next pass.
+              try {
+                await this.persistDurableEntries();
+              } catch {
+                // The original durable frame is still present if replacement fails.
+              }
+              this.items.unshift(entry);
+              await new Promise((resolve) =>
+                setTimeout(resolve, this.opts.baseDelayMs ?? 250),
+              );
+              if (!this.running) return;
+            }
+          }
         }
       } finally {
         this.inFlight--;
@@ -273,6 +308,39 @@ export class DurableQueue {
     while (this.items.length < this.capacity && this.replayBacklog.length)
       this.items.push(this.replayBacklog.shift()!);
     this.updateDepth();
+  }
+  private async appendDeadLetter(entry: Entry): Promise<void> {
+    if (!this.opts.deadLetterPath) return;
+    await this.enqueuePersistence(async () => {
+      const frame = encodeFrame({
+        ...entry,
+        error: entry.deadLetterError ?? "",
+      });
+      const maximum = this.opts.maxDeadLetterBytes ?? 0;
+      if (maximum > 0) {
+        let existingBytes = 0;
+        try {
+          existingBytes = (await stat(this.opts.deadLetterPath!)).size;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        if (existingBytes + frame.length > maximum)
+          throw new Error(
+            `dead-letter file exceeds configured ${maximum} byte limit`,
+          );
+      }
+      await appendDurably(this.opts.deadLetterPath!, frame);
+    });
+  }
+  private async persistDurableEntries(): Promise<void> {
+    if (!this.opts.spoolPath) return;
+    await this.enqueuePersistence(async () => {
+      const content = Buffer.concat(
+        [...this.durable.values()].map((value) => encodeFrame(value)),
+      );
+      await replaceDurably(this.opts.spoolPath!, content);
+      this.metrics.queueSpoolBytes = content.length;
+    });
   }
   private async acknowledge(entry: Entry): Promise<void> {
     if (!this.opts.spoolPath) {
@@ -294,8 +362,9 @@ export class DurableQueue {
     await this.actionProgress?.ack(entry.update.update_id);
   }
   private enqueuePersistence(operation: () => Promise<void>): Promise<void> {
-    this.persistence = this.persistence.then(operation, operation);
-    return this.persistence;
+    const pending = this.persistence.then(operation, operation);
+    this.persistence = pending.catch(() => undefined);
+    return pending;
   }
   private updateDepth(): void {
     this.metrics.queueDepth = this.items.length + this.replayBacklog.length;

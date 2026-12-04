@@ -44,7 +44,7 @@ import {
   createUpdatePipeline,
 } from "../src/middleware.js";
 import { DurableQueue } from "../src/queue.js";
-import { encodeFrame } from "../src/persistence.js";
+import { decodeFrames, encodeFrame } from "../src/persistence.js";
 import { UpdateDeduplicator } from "../src/dedup.js";
 import { TlsCertificateReloader } from "../src/tls-reload.js";
 import { ACL, AuditLog, createAclMiddleware } from "../src/security.js";
@@ -89,10 +89,16 @@ test("runtime configuration defaults and validates Telegram request pacing", () 
   assert.equal(configFromEnv({}).telegramRequestsPerSecond, 30);
   assert.equal(configFromEnv({}).maxRetries, undefined);
   assert.equal(configFromEnv({}).retryBaseDelayMs, undefined);
+  assert.equal(configFromEnv({}).deadLetterMaxBytes, undefined);
   assert.equal(configFromEnv({}).webhookBodyLimitBytes, 4 * 1024 * 1024);
   assert.equal(
     configFromEnv({ LL_TS_WEBHOOK_BODY_LIMIT_BYTES: "4096" })
       .webhookBodyLimitBytes,
+    4096,
+  );
+  assert.equal(
+    configFromEnv({ LL_TS_DLQ_PATH: "dead.bin", LL_TS_DLQ_MAX_BYTES: "4096" })
+      .deadLetterMaxBytes,
     4096,
   );
   assert.equal(
@@ -124,6 +130,21 @@ test("runtime configuration defaults and validates Telegram request pacing", () 
       () => validateRuntimeConfig(configFromEnv(env)),
       /maxRetries|retryBaseDelayMs/,
     );
+  for (const value of ["-1", "1.5", "2147483648"])
+    assert.throws(
+      () =>
+        validateRuntimeConfig(
+          configFromEnv({
+            LL_TS_DLQ_PATH: "dead.bin",
+            LL_TS_DLQ_MAX_BYTES: value,
+          }),
+        ),
+      /deadLetterMaxBytes/,
+    );
+  assert.throws(
+    () => validateRuntimeConfig(configFromEnv({ LL_TS_DLQ_MAX_BYTES: "4096" })),
+    /deadLetterPath/,
+  );
   assert.throws(
     () =>
       validateRuntimeConfig(
@@ -288,6 +309,7 @@ test("runtime configuration maps supported canonical Go TOML sections", async ()
       "max_retries = 4",
       "retry_base_seconds = 2",
       'dead_letter_path = "dead.bin"',
+      "dead_letter_max_bytes = 8192",
       'metrics_path = "/metrics"',
     ].join("\n"),
   );
@@ -298,6 +320,7 @@ test("runtime configuration maps supported canonical Go TOML sections", async ()
     assert.equal(config.queueCapacity, 200);
     assert.equal(config.spoolPath, "spool.bin");
     assert.equal(config.deadLetterPath, "dead.bin");
+    assert.equal(config.deadLetterMaxBytes, 8192);
     assert.equal(config.maxRetries, 4);
     assert.equal(config.retryBaseDelayMs, 2000);
     assert.equal(config.webhookSecret, "test-secret");
@@ -347,6 +370,77 @@ test("DurableQueue applies configured retry count before durable dead-lettering"
       await new Promise((resolve) => setTimeout(resolve, 5));
     assert.equal(attempts, 1);
     assert.equal(queue.stats.deadLettered, 1);
+    assert.ok((await readFile(deadLetterPath)).length > 0);
+  } finally {
+    await queue.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("DurableQueue preserves pending DLQ writes and does not rerun failed handlers", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "lazygram-dlq-limit-"));
+  const deadLetterPath = join(directory, "deadletters.bin");
+  const spoolPath = join(directory, "queue.bin");
+  await writeFile(deadLetterPath, Buffer.alloc(4096));
+  let attempts = 0;
+  const queue = new DurableQueue(
+    2,
+    async () => {
+      attempts++;
+      throw new Error("permanent test failure");
+    },
+    {
+      api: { call: async <T>() => undefined as T },
+      signal: new AbortController().signal,
+    },
+    {
+      maxRetries: 0,
+      baseDelayMs: 10,
+      spoolPath,
+      deadLetterPath,
+      maxDeadLetterBytes: 4096,
+    },
+  );
+  try {
+    assert.equal(
+      await queue.push({ update_id: 9102, message: { text: "x" } }),
+      true,
+    );
+    queue.start(1);
+    const deadline = Date.now() + 2_000;
+    while (
+      (queue.stats.failed === 0 ||
+        queue.stats.queueDepth + queue.stats.queueInflight !== 1) &&
+      Date.now() < deadline
+    )
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(attempts, 1);
+    assert.equal(queue.stats.deadLettered, 0);
+    assert.equal(queue.stats.queueDepth + queue.stats.queueInflight, 1);
+    const pendingEntries = decodeFrames<{ deadLetterError?: string }>(
+      await readFile(spoolPath),
+    );
+    assert.ok(
+      pendingEntries.some((entry) => typeof entry.deadLetterError === "string"),
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(
+      attempts,
+      1,
+      "pending DLQ retries must not invoke the handler",
+    );
+    await writeFile(deadLetterPath, Buffer.alloc(0));
+    const appendDeadline = Date.now() + 2_000;
+    while (
+      (queue.stats.deadLettered === 0 ||
+        queue.stats.queueDepth + queue.stats.queueInflight !== 0) &&
+      Date.now() < appendDeadline
+    )
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(queue.stats.deadLettered, 1);
+    assert.equal(queue.stats.queueDepth, 0);
+    assert.equal(attempts, 1);
     assert.ok((await readFile(deadLetterPath)).length > 0);
   } finally {
     await queue.stop();
