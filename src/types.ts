@@ -99,6 +99,10 @@ export interface RuntimeConfig {
   queueCapacity: number;
   spoolPath?: string;
   deadLetterPath?: string;
+  /** Handler failures allowed before dead-lettering (default: 8). */
+  maxRetries?: number;
+  /** Initial exponential retry delay in milliseconds (default: 250). */
+  retryBaseDelayMs?: number;
   /** Maximum outbound Telegram API calls per second for this process (default 30). */
   telegramRequestsPerSecond?: number;
   /** Process-local webhook deduplication (10 minutes/100,000 IDs by default); false disables it. */

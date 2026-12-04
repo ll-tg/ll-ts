@@ -26,6 +26,14 @@ export function configFromEnv(
     queueCapacity: Number(env.LL_TS_QUEUE_CAPACITY ?? 1024),
     spoolPath: env.LL_TS_SPOOL_PATH,
     deadLetterPath: env.LL_TS_DLQ_PATH,
+    maxRetries:
+      env.LL_TS_MAX_RETRIES === undefined
+        ? undefined
+        : Number(env.LL_TS_MAX_RETRIES),
+    retryBaseDelayMs:
+      env.LL_TS_RETRY_BASE_DELAY_MS === undefined
+        ? undefined
+        : Number(env.LL_TS_RETRY_BASE_DELAY_MS),
     telegramRequestsPerSecond: Number(
       env.LL_TS_TELEGRAM_REQUESTS_PER_SECOND ?? 30,
     ),
@@ -137,6 +145,10 @@ function mapCanonicalToml(
   }
   if (typeof runtime.dead_letter_path === "string")
     result.deadLetterPath = runtime.dead_letter_path;
+  if (typeof runtime.max_retries === "number")
+    result.maxRetries = runtime.max_retries;
+  if (typeof runtime.retry_base_seconds === "number")
+    result.retryBaseDelayMs = runtime.retry_base_seconds * 1000;
   if (typeof runtime.metrics_path === "string")
     result.metricsPath = runtime.metrics_path;
   if (typeof security.webhook_secret === "string")
@@ -186,6 +198,20 @@ export function validateRuntimeConfig(config: RuntimeConfig): void {
     throw new Error("queueCapacity must be a positive safe integer");
   if (!Number.isSafeInteger(config.workers) || config.workers < 1)
     throw new Error("workers must be a positive safe integer");
+  if (
+    config.maxRetries !== undefined &&
+    (!Number.isSafeInteger(config.maxRetries) ||
+      config.maxRetries < 0 ||
+      config.maxRetries > 1000)
+  )
+    throw new Error("maxRetries must be an integer from 0 through 1000");
+  if (
+    config.retryBaseDelayMs !== undefined &&
+    (!Number.isSafeInteger(config.retryBaseDelayMs) ||
+      config.retryBaseDelayMs < 1 ||
+      config.retryBaseDelayMs > 60_000)
+  )
+    throw new Error("retryBaseDelayMs must be an integer from 1 through 60000");
   if (
     config.webhookBodyLimitBytes !== undefined &&
     (!Number.isSafeInteger(config.webhookBodyLimitBytes) ||

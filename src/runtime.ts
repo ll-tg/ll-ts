@@ -125,6 +125,8 @@ export class BotRuntime {
       {
         spoolPath: config.spoolPath,
         deadLetterPath: config.deadLetterPath,
+        maxRetries: config.maxRetries,
+        baseDelayMs: config.retryBaseDelayMs,
       },
       this.metrics,
     );

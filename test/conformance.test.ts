@@ -87,6 +87,8 @@ test("Telegram request limiter spaces concurrent calls in FIFO order", async () 
 
 test("runtime configuration defaults and validates Telegram request pacing", () => {
   assert.equal(configFromEnv({}).telegramRequestsPerSecond, 30);
+  assert.equal(configFromEnv({}).maxRetries, undefined);
+  assert.equal(configFromEnv({}).retryBaseDelayMs, undefined);
   assert.equal(configFromEnv({}).webhookBodyLimitBytes, 4 * 1024 * 1024);
   assert.equal(
     configFromEnv({ LL_TS_WEBHOOK_BODY_LIMIT_BYTES: "4096" })
@@ -103,6 +105,25 @@ test("runtime configuration defaults and validates Telegram request pacing", () 
       .telegramRequestsPerSecond,
     12.5,
   );
+  assert.equal(
+    configFromEnv({ LL_TS_MAX_RETRIES: "4", LL_TS_RETRY_BASE_DELAY_MS: "800" })
+      .maxRetries,
+    4,
+  );
+  assert.equal(
+    configFromEnv({ LL_TS_RETRY_BASE_DELAY_MS: "800" }).retryBaseDelayMs,
+    800,
+  );
+  for (const env of [
+    { LL_TS_MAX_RETRIES: "-1" },
+    { LL_TS_MAX_RETRIES: "1001" },
+    { LL_TS_RETRY_BASE_DELAY_MS: "0" },
+    { LL_TS_RETRY_BASE_DELAY_MS: "60001" },
+  ])
+    assert.throws(
+      () => validateRuntimeConfig(configFromEnv(env)),
+      /maxRetries|retryBaseDelayMs/,
+    );
   assert.throws(
     () =>
       validateRuntimeConfig(
@@ -264,6 +285,8 @@ test("runtime configuration maps supported canonical Go TOML sections", async ()
       "tls_auto_reload = true",
       "tls_reload_seconds = 45",
       "[runtime]",
+      "max_retries = 4",
+      "retry_base_seconds = 2",
       'dead_letter_path = "dead.bin"',
       'metrics_path = "/metrics"',
     ].join("\n"),
@@ -275,6 +298,8 @@ test("runtime configuration maps supported canonical Go TOML sections", async ()
     assert.equal(config.queueCapacity, 200);
     assert.equal(config.spoolPath, "spool.bin");
     assert.equal(config.deadLetterPath, "dead.bin");
+    assert.equal(config.maxRetries, 4);
+    assert.equal(config.retryBaseDelayMs, 2000);
     assert.equal(config.webhookSecret, "test-secret");
     assert.deepEqual(config.polling, {
       enabled: true,
@@ -291,6 +316,40 @@ test("runtime configuration maps supported canonical Go TOML sections", async ()
     });
     validateRuntimeConfig(config);
   } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("DurableQueue applies configured retry count before durable dead-lettering", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "lazygram-retry-config-"));
+  const deadLetterPath = join(directory, "deadletters.bin");
+  let attempts = 0;
+  const queue = new DurableQueue(
+    2,
+    async () => {
+      attempts++;
+      throw new Error("permanent test failure");
+    },
+    {
+      api: { call: async <T>() => undefined as T },
+      signal: new AbortController().signal,
+    },
+    { maxRetries: 0, baseDelayMs: 10, deadLetterPath },
+  );
+  try {
+    assert.equal(
+      await queue.push({ update_id: 9101, message: { text: "x" } }),
+      true,
+    );
+    queue.start(1);
+    const deadline = Date.now() + 2_000;
+    while (queue.stats.deadLettered === 0 && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(attempts, 1);
+    assert.equal(queue.stats.deadLettered, 1);
+    assert.ok((await readFile(deadLetterPath)).length > 0);
+  } finally {
+    await queue.stop();
     await rm(directory, { recursive: true, force: true });
   }
 });
