@@ -10,11 +10,11 @@ A minimal service command is:
 
 Configure restart-on-failure, a stop timeout long enough for queued work, and environment-file permissions appropriate for the bot token. Verify `GET /healthz` after start and `GET /readyz` before routing traffic. Preserve the spool directory across restarts so replay can occur.
 
-Startup rejects invalid listener ports, empty hosts, non-positive queue/worker counts, duplicate endpoint paths, negative polling timeouts, and paths that alias between the update spool, dead-letter file, and polling offset. Workers are process-local and currently capped at nine. Keep one runtime process per spool file; the JSONL spool is not a shared/distributed queue and does not coordinate active consumers across replicas.
+Startup rejects invalid listener ports, empty hosts, non-positive queue/worker counts, duplicate endpoint paths, negative polling timeouts, and paths that alias between the update spool, dead-letter file, and polling offset. Workers are process-local and currently capped at nine. Keep one runtime process per spool file; the framed binary spool is not a shared/distributed queue and does not coordinate active consumers across replicas.
 
 Polling can be enabled with `polling.enabled: true`, `polling.timeoutSeconds` (Telegram long-poll timeout, capped at 50 seconds), and a persistent `polling.offsetPath`. A configured polling offset requires `spoolPath`; startup fails rather than committing offsets for updates held only in memory. Each update is durably queued before the next offset is persisted. The polling loop shares queue retries and the dead-letter file and is stopped with the runtime. Webhook mode remains the default when polling is omitted or disabled.
 
-Spool and dead-letter appends are flushed before acceptance/acknowledgement, and the spool is compacted through an atomic file replacement. Newly written persistence files are set to mode `0600`; retain backups and disk monitoring because the queue remains an at-least-once mechanism (a crash after a Telegram side effect but before acknowledgement can repeat that side effect).
+Spool and dead-letter appends are flushed before acceptance/acknowledgement, and the spool is compacted through an atomic file replacement. Queue spool and action-progress records use versioned framed binary persistence, not JSONL. Newly written persistence files are set to mode `0600`; retain backups and disk monitoring because the queue remains an at-least-once mechanism (a crash after a Telegram side effect but before acknowledgement can repeat that side effect).
 
 For a source entrypoint deployment, invoke the launcher rather than Node directly:
 
@@ -28,7 +28,6 @@ Set `LL_TS_FILE_ROOT` or `fileRoot` in runtime configuration to allow relative l
 
 ## Configuration and validation
 
-The `--config` file is a JSON `RuntimeConfig`; keep a checked-in example or document every field used by `src/config.ts` when adding deployment settings. The launcher starts the exported default `bot` or named `bot`, calls `start()`, and invokes `stop()` on shutdown. Native examples are intentionally excluded from the ordinary TypeScript build, so CI should parse/transpile those examples explicitly if they are part of a release guarantee.
+The `--config` file is a JSON `RuntimeConfig`; `telegramRequestsPerSecond` sets the process-local outbound Telegram API pace (default 30; valid range `> 0` through 1000). The equivalent environment variable is `LL_TS_TELEGRAM_REQUESTS_PER_SECOND`. Keep a checked-in example or document every field used by `src/config.ts` when adding deployment settings. The launcher starts the exported default `bot` or named `bot`, calls `start()`, and invokes `stop()` on shutdown. Native examples are intentionally excluded from the ordinary TypeScript build, so CI should parse/transpile those examples explicitly if they are part of a release guarantee.
 
 The runtime fetches `api.min.json` before shortest-syntax startup. Treat schema availability as an operational dependency and fail closed when the fetch or validation fails.
-

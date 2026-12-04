@@ -123,6 +123,8 @@ export class NativeBot {
 
   /** Register the shortest route form: route("/start", ctx => ctx.send("Hello")). */
   route(pattern: string, handler: RouteHandler): this {
+    if (typeof pattern !== "string" || !pattern.trim())
+      throw new Error("route pattern must be a non-empty string");
     if (pattern.startsWith("/")) {
       this.routes.push({
         kind: "command",
@@ -134,6 +136,8 @@ export class NativeBot {
     }
     const split = pattern.indexOf(":");
     if (split > 0 && isUpdateEvent(pattern.slice(0, split))) {
+      if (split === pattern.length - 1)
+        throw new Error("event route payload must be non-empty");
       this.routes.push({
         kind: "event",
         event: pattern.slice(0, split),
@@ -186,6 +190,8 @@ export class NativeBot {
   }
 
   on(event: UpdateEvent, handler: RouteHandler): this {
+    if (!isUpdateEvent(event))
+      throw new Error(`unsupported Telegram update event: ${event}`);
     this.routes.push({ kind: "event", event, handler });
     return this;
   }

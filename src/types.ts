@@ -43,6 +43,18 @@ export interface TelegramApi {
     method: string,
     params?: Record<string, unknown>,
   ): Promise<T>;
+  callForm?<T = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<T>;
+  callGet?<T = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<T>;
+  callChecked?<T = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<T>;
   getUpdates?: TelegramMethod;
   sendMessage?: TelegramMethod;
   send_message?: TelegramMethod;
@@ -70,6 +82,8 @@ export interface RuntimeConfig {
   queueCapacity: number;
   spoolPath?: string;
   deadLetterPath?: string;
+  /** Maximum outbound Telegram API calls per second for this process (default 30). */
+  telegramRequestsPerSecond?: number;
   workers: number;
   healthPath: string;
   readyPath: string;

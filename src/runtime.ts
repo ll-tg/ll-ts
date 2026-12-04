@@ -69,6 +69,7 @@ export class BotRuntime {
         this.metrics.telegramRequests++;
         if (failed) this.metrics.telegramErrors++;
       },
+      config.telegramRequestsPerSecond ?? 30,
     );
     const context: BotContext = {
       api: this.api,

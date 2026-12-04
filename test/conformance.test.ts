@@ -9,6 +9,7 @@ import {
   fetchSchema,
   indexMethods,
   validateSchema,
+  installApiSchema,
   type ApiMethod,
 } from "../src/schema.js";
 import {
@@ -19,6 +20,8 @@ import {
   pollOptions,
 } from "../src/helpers.js";
 import { validateSemantics } from "../src/semantics.js";
+import { configFromEnv, validateRuntimeConfig } from "../src/config.js";
+import { RequestRateLimiter } from "../src/rate-limit.js";
 import {
   createPolicyDecisionApi,
   createUpdatePipeline,
@@ -28,8 +31,43 @@ import { encodeFrame } from "../src/persistence.js";
 import { NativeBot } from "../src/dsl.js";
 import {
   TelegramClient,
+  TelegramApiError,
   normalizeTelegramCompatibility,
 } from "../src/telegram.js";
+
+test("Telegram request limiter spaces concurrent calls in FIFO order", async () => {
+  let now = 0;
+  const sleeps: number[] = [];
+  const limiter = new RequestRateLimiter(
+    1000 / 30,
+    () => now,
+    async (milliseconds) => {
+      sleeps.push(milliseconds);
+      now += milliseconds;
+    },
+  );
+
+  await Promise.all([limiter.wait(), limiter.wait(), limiter.wait()]);
+
+  assert.equal(sleeps.length, 2);
+  assert.ok(sleeps.every((value) => Math.abs(value - 1000 / 30) < 1e-9));
+});
+
+test("runtime configuration defaults and validates Telegram request pacing", () => {
+  assert.equal(configFromEnv({}).telegramRequestsPerSecond, 30);
+  assert.equal(
+    configFromEnv({ LL_TS_TELEGRAM_REQUESTS_PER_SECOND: "12.5" })
+      .telegramRequestsPerSecond,
+    12.5,
+  );
+  assert.throws(
+    () =>
+      validateRuntimeConfig(
+        configFromEnv({ LL_TS_TELEGRAM_REQUESTS_PER_SECOND: "0" }),
+      ),
+    /telegramRequestsPerSecond/,
+  );
+});
 
 const methods: ApiMethod[] = [
   {
@@ -955,6 +993,21 @@ test("callback payload routes match callback data, not callback IDs", async () =
   assert.equal(handled, 1);
 });
 
+test("native routes reject empty patterns, empty filters, and unknown events", () => {
+  const bot = new NativeBot();
+  const handler = () => undefined;
+  assert.throws(() => bot.route("", handler), /non-empty string/);
+  assert.throws(
+    () => bot.route("callback_query:", handler),
+    /payload must be non-empty/,
+  );
+  assert.throws(
+    () => bot.on("not_a_telegram_event", handler),
+    /unsupported Telegram update event/,
+  );
+  assert.doesNotThrow(() => bot.on("callback_query", handler));
+});
+
 test("TelegramClient rejects getUpdates until an active webhook is removed", async () => {
   const originalFetch = globalThis.fetch;
   let requests = 0;
@@ -1073,6 +1126,206 @@ test("TelegramClient normalizes Telegram aliases and rejects ambiguous fields", 
       }),
       { nested: [{ type: "KeyboardButtonRequestUsers" }] },
     );
+  } finally {
+    api.close();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Telegram 429 errors expose retry_after without automatic retry", async () => {
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests++;
+    return new Response(
+      JSON.stringify({
+        ok: false,
+        error_code: 429,
+        description: "Too Many Requests",
+        parameters: { retry_after: 17, migrate_to_chat_id: -1007 },
+      }),
+      { status: 429, statusText: "Too Many Requests" },
+    );
+  };
+  const api = new TelegramClient("test-token");
+  try {
+    await assert.rejects(
+      api.call("sendMessage", { chat_id: 1, text: "Hi" }),
+      (error: unknown) => {
+        assert.ok(error instanceof TelegramApiError);
+        assert.equal(error.errorCode, 429);
+        assert.equal(error.retryAfterSeconds, 17);
+        assert.equal(error.migrateToChatId, -1007);
+        return true;
+      },
+    );
+    assert.equal(requests, 1, "retry policy remains under caller control");
+  } finally {
+    api.close();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Telegram API helpers encode POST form and GET query requests safely", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{
+    url: string;
+    method: string;
+    contentType: string | null;
+    body: string;
+  }> = [];
+  globalThis.fetch = async (input, init) => {
+    requests.push({
+      url: String(input),
+      method: String(init?.method),
+      contentType: new Headers(init?.headers).get("content-type"),
+      body: typeof init?.body === "string" ? init.body : "",
+    });
+    return new Response(JSON.stringify({ ok: true, result: true }), {
+      status: 200,
+    });
+  };
+  const api = new TelegramClient(
+    "secret-token",
+    30_000,
+    undefined,
+    undefined,
+    1_000_000,
+  );
+  try {
+    await api.callForm("sendMessage", {
+      chat_id: 7,
+      text: "A & B",
+      entities: [{ type: "bold" }],
+    });
+    await api.callGet("getUpdates", {
+      offset: 9,
+      allowed_updates: ["message", "callback_query"],
+    });
+    assert.equal(requests[0]?.method, "POST");
+    assert.match(
+      requests[0]?.contentType ?? "",
+      /application\/x-www-form-urlencoded/,
+    );
+    assert.equal(
+      requests[0]?.body,
+      "chat_id=7&text=A+%26+B&entities=%5B%7B%22type%22%3A%22bold%22%7D%5D",
+    );
+    assert.equal(requests[1]?.method, "GET");
+    assert.equal(requests[1]?.contentType, null);
+    assert.match(requests[1]?.url ?? "", /offset=9/);
+    assert.match(
+      requests[1]?.url ?? "",
+      /allowed_updates=%5B%22message%22%2C%22callback_query%22%5D/,
+    );
+    assert.equal(requests[1]?.body, "");
+  } finally {
+    api.close();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("schema-checked calls require catalog and validate required, unknown, and basic parameter types", async () => {
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests++;
+    return new Response(JSON.stringify({ ok: true, result: true }), {
+      status: 200,
+    });
+  };
+  const api = new TelegramClient(
+    "checked-token",
+    30_000,
+    undefined,
+    undefined,
+    1_000_000,
+  );
+  try {
+    assert.throws(
+      () => api.callChecked("sendMessage", { chat_id: 1, text: "hi" }),
+      /schema is not installed/,
+    );
+    installApiSchema({
+      version: "Bot API 9.0",
+      methods: {
+        sendMessage: {
+          name: "sendMessage",
+          fields: [
+            { name: "chat_id", required: true, types: ["Integer", "String"] },
+            { name: "text", required: true, types: ["String"] },
+            {
+              name: "disable_notification",
+              required: false,
+              types: ["Boolean"],
+            },
+          ],
+        },
+      },
+    });
+    assert.throws(
+      () => api.callChecked("sendMessage", { chat_id: 1 }),
+      /Missing required parameter text/,
+    );
+    assert.throws(
+      () =>
+        api.callChecked("sendMessage", { chat_id: 1, text: "hi", typo: true }),
+      /Unknown parameter typo/,
+    );
+    assert.throws(
+      () =>
+        api.callChecked("sendMessage", {
+          chat_id: 1,
+          text: "hi",
+          disable_notification: "yes",
+        }),
+      /Invalid type for parameter disable_notification/,
+    );
+    await api.callChecked("sendMessage", {
+      chat_id: 1,
+      text: "hi",
+      disable_notification: false,
+    });
+    assert.equal(requests, 1, "validation failures must not dispatch");
+  } finally {
+    api.close();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Telegram API error description redacts a token and retains structured metadata", async () => {
+  const originalFetch = globalThis.fetch;
+  const token = "987654:secret";
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        ok: false,
+        error_code: 429,
+        description: `token ${token}`,
+        parameters: { retry_after: 3, migrate_to_chat_id: -55 },
+      }),
+      { status: 429 },
+    );
+  const api = new TelegramClient(
+    token,
+    30_000,
+    undefined,
+    undefined,
+    1_000_000,
+  );
+  try {
+    await assert.rejects(api.call("sendMessage", {}), (error: unknown) => {
+      assert.ok(error instanceof TelegramApiError);
+      assert.equal(error.errorCode, 429);
+      assert.equal(error.retryAfterSeconds, 3);
+      assert.equal(error.migrateToChatId, -55);
+      assert.doesNotMatch(
+        error.message,
+        new RegExp(token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+      );
+      assert.match(error.message, /\[redacted\]/);
+      return true;
+    });
   } finally {
     api.close();
     globalThis.fetch = originalFetch;

@@ -1,6 +1,7 @@
 export * from "./types.js";
 export * from "./schema.js";
 export * from "./telegram.js";
+export * from "./rate-limit.js";
 export * from "./queue.js";
 export * from "./middleware.js";
 export * from "./runtime.js";

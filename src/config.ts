@@ -21,6 +21,9 @@ export function configFromEnv(
     queueCapacity: Number(env.LL_TS_QUEUE_CAPACITY ?? 1024),
     spoolPath: env.LL_TS_SPOOL_PATH,
     deadLetterPath: env.LL_TS_DLQ_PATH,
+    telegramRequestsPerSecond: Number(
+      env.LL_TS_TELEGRAM_REQUESTS_PER_SECOND ?? 30,
+    ),
     workers: Number(env.LL_TS_WORKERS ?? 9),
     healthPath: "/healthz",
     readyPath: "/readyz",
@@ -64,6 +67,15 @@ export function validateRuntimeConfig(config: RuntimeConfig): void {
     throw new Error("queueCapacity must be a positive safe integer");
   if (!Number.isSafeInteger(config.workers) || config.workers < 1)
     throw new Error("workers must be a positive safe integer");
+  if (
+    config.telegramRequestsPerSecond !== undefined &&
+    (!Number.isFinite(config.telegramRequestsPerSecond) ||
+      config.telegramRequestsPerSecond <= 0 ||
+      config.telegramRequestsPerSecond > 1000)
+  )
+    throw new Error(
+      "telegramRequestsPerSecond must be greater than 0 and at most 1000",
+    );
 
   const endpoints = [
     ["webhookPath", config.webhookPath],
