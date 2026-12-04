@@ -1,6 +1,6 @@
 # lazygram shortest syntax in TypeScript source files
 
-`ll-ts` accepts lazygram's canonical shortest bot syntax directly in a `.ts` file. It parses recognized DSL source instead of transpiling it, so a route-only bot needs no imports, `.lz` companion, generated helper, export, or explicit `start()` call. This TypeScript syntax does not support native-language blocks or language route targets; use ordinary TypeScript for custom logic:
+`ll-ts` accepts lazygram's canonical shortest bot syntax directly in a `.ts` file. This TypeScript syntax does not support native-language blocks or language route targets; use ordinary TypeScript for custom logic:
 
 ```ts
 /start "Welcome"
@@ -15,9 +15,9 @@ Run it with the target language's native extension and the normal runner:
 TELEGRAM_BOT_TOKEN=... ll-ts ./examples/bot.ts
 ```
 
-The CLI starts the runtime and shuts it down on `SIGINT`/`SIGTERM`. Use `--config ./config.json` or `--config ./config.toml` instead of environment configuration when desired; TOML accepts the TypeScript `RuntimeConfig` names and a documented subset of canonical Go config sections/fields, while daemon-only settings are not mapped. The implementation and examples live in `src/shortest.ts`, `examples/shortest-syntax.ts`, `examples/main.ts`, and `examples/bot.ts`.
+The CLI starts the runtime and shuts it down on `SIGINT`/`SIGTERM`. Use `--config ./config.json` or `--config ./config.toml` instead of environment configuration when desired; TOML accepts the TypeScript `RuntimeConfig` names and a documented subset of Go-style config sections/fields, while daemon-only settings are not mapped. The implementation and examples live in `src/shortest.ts`, `examples/shortest-syntax.ts`, `examples/main.ts`, and `examples/bot.ts`.
 
-This file format implements shortest routes, method-free Telegram API actions, event/payload routing, inline response forms, placeholders, compact JSON/media/keyboard syntax, and sequences. The route-only `.ts` entrypoint is detected and started automatically; it needs no imports, export, or handwritten runner code. The native API now rejects empty `route()` patterns, empty `event:payload` filters, and unsupported event names passed to `on()` at registration; this is not comprehensive update or handler validation. It intentionally does not implement lazygram's `@language name { ... }` blocks, `language:name` route targets, or daemon-side Lua policy files. Use ordinary TypeScript for custom logic and extensions; dependencies follow normal Node package declaration/import/build resolution, without cross-language bridging or automatic package installation. The native TypeScript API remains available for imports, branching, reusable functions, and programmatic lifecycle control. Unlike `.lz`, these DSL lines are raw source, not valid TypeScript expressions for use inside a larger TypeScript module.
+This file format implements shortest routes, method-free Telegram API actions, event/payload routing, inline response forms, placeholders, compact JSON/media/keyboard syntax, and sequences. The route-only `.ts` entrypoint is detected and started automatically; it needs no imports, export, or handwritten runner code. The native API now rejects empty `route()` patterns, empty `event:payload` filters, and unsupported event names passed to `on()` at registration; this is not comprehensive update or handler validation. It intentionally does not implement `@language name { ... }` blocks, `language:name` route targets, or daemon-side Lua policy files. Use ordinary TypeScript for custom logic and extensions; dependencies follow normal Node package declaration/import/build resolution, without cross-language bridging or automatic package installation. The native TypeScript API remains available for imports, branching, reusable functions, and programmatic lifecycle control.
 
 JSON is still used at Telegram's required HTTP boundary and for JSON shorthand in the source grammar. Durable queue and action-progress state use versioned, framed binary files, not JSONL/JSON persistence. Consequently, full internal or internet-wide JSON-zero operation is not feasible without replacing the Telegram wire protocol; JSON shorthand in the DSL is an input syntax, not a promise of JSON-free transport.
 
@@ -63,7 +63,7 @@ callback_query:yes "Received" alert
 
 ## Telegram API action routes
 
-The CLI fetches the authoritative `api.min.json` from `ll-tg/api` at DSL startup, validates its Bot API version and bounded method/field metadata in memory, and derives the route catalog, positional argument mapping, requiredness, primitive-type checks, and runtime field metadata from that response. It never writes or caches the schema. A failed or malformed fetch fails startup closed rather than silently using stale routes. Synchronous library callers of `parseShortestSyntax`/`createShortestBot` may pass `methods` or a validated `schema`; callers that omit method metadata must use explicit TypeScript API parameter objects rather than relying on a bundled snapshot.
+The schema is never written or cached. A failed or malformed fetch fails startup closed rather than silently using stale routes. Synchronous library callers of `parseShortestSyntax`/`createShortestBot` may pass `methods` or a validated `schema`; callers that omit method metadata must use explicit TypeScript API parameter objects rather than relying on a bundled snapshot.
 
 ```ts
 /start "Replying in chat {chat_id}: {text}"
