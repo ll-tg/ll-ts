@@ -304,28 +304,33 @@ function matches(route: Route, update: TelegramUpdate): boolean {
 }
 
 function eventPayload(event: string, object: Record<string, unknown>): unknown {
-  const fields =
-    event === "callback_query"
-      ? ["data"]
-      : event === "inline_query"
-        ? ["query"]
-        : event === "pre_checkout_query"
-          ? ["invoice_payload"]
-          : [
-              "text",
-              "caption",
-              "data",
-              "query",
-              "invoice_payload",
-              "poll_id",
-              "user_id",
-              "chat_id",
-              "message_id",
-              "id",
-            ];
+  if (
+    [
+      "message",
+      "edited_message",
+      "channel_post",
+      "edited_channel_post",
+      "business_message",
+      "edited_business_message",
+    ].includes(event)
+  )
+    return object.text;
+  if (event === "callback_query") return object.data;
+  const fields = [
+    "data",
+    "query",
+    "id",
+    "user_id",
+    "chat_id",
+    "invoice_payload",
+  ];
   for (const field of fields) {
     const value = object[field];
-    if (value !== undefined && value !== null) return value;
+    if (
+      typeof value === "string" ||
+      (typeof value === "number" && Number.isInteger(value))
+    )
+      return value;
   }
   return undefined;
 }

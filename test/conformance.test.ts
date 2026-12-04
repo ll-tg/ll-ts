@@ -1828,6 +1828,73 @@ test("callback payload routes match callback data, not callback IDs", async () =
   assert.equal(handled, 1);
 });
 
+test("event payload filters follow reference extraction order and message text", async () => {
+  const bot = new NativeBot();
+  const handled: string[] = [];
+  bot.route("shipping_query:user-7", () => handled.push("user"));
+  bot.route("shipping_query:query-3", () => handled.push("id"));
+  bot.route("inline_query:inline-9", () => handled.push("inline-id"));
+  bot.route("message:caption-only", () => handled.push("caption"));
+
+  const handler = bot.handler();
+  const context = {
+    api: { call: async <T>() => undefined as T },
+    signal: new AbortController().signal,
+  };
+  await handler(
+    {
+      update_id: 1,
+      shipping_query: { id: "query-3", user_id: "user-7" },
+    },
+    context,
+  );
+  await handler({ update_id: 2, inline_query: { id: "inline-9" } }, context);
+  await handler(
+    { update_id: 3, message: { caption: "caption-only" } },
+    context,
+  );
+
+  assert.deepEqual(handled, ["id", "inline-id"]);
+});
+
+test("shortest runtime acknowledges callback queries without a matching route", async () => {
+  const bot = createShortestBot('callback_query:approve "Approved"', {
+    methods,
+  });
+  const calls: Array<[string, Record<string, unknown>]> = [];
+  const handler = bot.handler();
+  const context = {
+    api: {
+      call: async <T>(method: string, params: Record<string, unknown> = {}) => {
+        calls.push([method, params]);
+        return undefined as T;
+      },
+    },
+    signal: new AbortController().signal,
+  };
+  await handler(
+    {
+      update_id: 42,
+      callback_query: { id: "callback-42", data: "reject" },
+    },
+    context,
+  );
+  await handler(
+    {
+      update_id: 43,
+      callback_query: { id: "callback-43", data: "approve" },
+    },
+    context,
+  );
+  assert.deepEqual(calls, [
+    ["answerCallbackQuery", { callback_query_id: "callback-42" }],
+    [
+      "answerCallbackQuery",
+      { callback_query_id: "callback-43", text: "Approved" },
+    ],
+  ]);
+});
+
 test("native routes reject empty patterns, empty filters, and unknown events", () => {
   const bot = new NativeBot();
   const handler = () => undefined;

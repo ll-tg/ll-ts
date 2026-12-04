@@ -1251,6 +1251,9 @@ export function createShortestBot(
       }
     });
   }
+  // The Go source runner acknowledges callback queries even when no source
+  // route matched, so an inline keyboard never remains in a pending state.
+  bot.route("callback_query", (ctx) => ctx.answerCallbackQuery());
   return bot;
 }
 function resultMessageId(result: unknown): unknown {

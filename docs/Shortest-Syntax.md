@@ -51,7 +51,7 @@ guest_message, widget_query, shared_widget_query, managed_bot,
 subscription, stopped_message_generation
 ```
 
-An event name matches any payload for that update. Add `:<payload>` for exact matching against a bounded set of common scalar fields (`data`, `query`, `id`, `invoice_payload`, `text`, `poll_id`, `user_id`, `chat_id`, `message_id`):
+An event name matches any payload for that update. Add `:<payload>` for exact matching. Message-shaped events compare their `text`; callback queries compare `data`; other event objects use the first available scalar in this order: `data`, `query`, `id`, `user_id`, `chat_id`, `invoice_payload`:
 
 ```ts
 shipping_query "Shipping query received"
@@ -59,7 +59,7 @@ poll_answer "Poll answer received"
 callback_query:yes "Received" alert
 ```
 
-`text` is ordinary message text, not callback data or slash commands. Use `ctx.update` in TypeScript for richer event-specific inspection.
+`text` is ordinary message text, not callback data or slash commands. A shortest-syntax bot automatically answers callback queries when no route matches, preventing an inline button from remaining pending. Use `ctx.update` in TypeScript for richer event-specific inspection.
 
 ## Telegram API action routes
 
