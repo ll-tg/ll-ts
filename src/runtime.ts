@@ -5,7 +5,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import { createServer as createTlsServer } from "node:https";
-import { timingSafeEqual } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type {
   RuntimeConfig,
@@ -13,13 +13,21 @@ import type {
   BotHandler,
   BotContext,
   Metrics,
+  ExternalStore,
   UpdateMiddleware,
 } from "./types.js";
 import { validateRuntimeConfig } from "./config.js";
 import { TelegramClient } from "./telegram.js";
 import { DurableQueue } from "./queue.js";
 import { replaceDurably } from "./persistence.js";
-import { runWithLease, type RuntimeCoordination } from "./coordination.js";
+import {
+  ClusterCoordinator,
+  SharedUpdateQueue,
+  runWithLease,
+  type RuntimeCoordination,
+} from "./coordination.js";
+import { UpdateDeduplicator } from "./dedup.js";
+import { TlsCertificateReloader } from "./tls-reload.js";
 
 export type LifecycleHooks = {
   onStart?: () => Promise<void> | void;
@@ -31,6 +39,7 @@ type PollingState = { nextOffset: number; pending: TelegramUpdate[] };
 
 export class BotRuntime {
   private server?: Server;
+  private readonly startedAt = Date.now();
   private readonly metrics: Metrics = {
     received: 0,
     processed: 0,
@@ -38,24 +47,54 @@ export class BotRuntime {
     retried: 0,
     deadLettered: 0,
     queueDepth: 0,
+    queueInflight: 0,
+    queueSpoolBytes: 0,
     telegramRequests: 0,
     telegramErrors: 0,
+    dedupEvictions: 0,
+    webhookAccepted: 0,
+    webhookRejected: 0,
+    pollingRequests: 0,
+    pollingErrors: 0,
+    policyRejected: 0,
+    policyErrors: 0,
+    queueRejected: 0,
+    queueEnqueued: 0,
+    sharedQueueErrors: 0,
   };
   private readonly queue: DurableQueue;
   private readonly api: TelegramClient;
+  private readonly deduplicator?: UpdateDeduplicator;
   private readonly lifecycle = new AbortController();
   private poller?: Promise<void>;
+  private pollerReady = true;
+  private pollerError?: string;
   private stopping = false;
   private readonly hooks: LifecycleHooks;
+  private tlsReloader?: TlsCertificateReloader;
+  private sharedQueue?: SharedUpdateQueue;
+  private sharedHealthy = true;
+  private sharedQueueError?: string;
+  private sharedTransfer?: Promise<void>;
 
   constructor(
     private readonly config: RuntimeConfig,
     handler: BotHandler,
     hooks: LifecycleHooks = {},
-    middleware?: UpdateMiddleware,
+    private readonly middleware?: UpdateMiddleware,
     private readonly coordination?: RuntimeCoordination,
+    private readonly store?: ExternalStore,
+    private readonly closeStoreOnStop = false,
   ) {
     validateRuntimeConfig(config);
+    this.pollerReady = !Boolean(config.polling?.enabled);
+    this.deduplicator =
+      config.webhookDedup === false
+        ? undefined
+        : new UpdateDeduplicator({
+            ...(config.webhookDedup ?? {}),
+            onEviction: () => this.metrics.dedupEvictions++,
+          });
     const pollTimeout =
       Math.max(
         1,
@@ -74,6 +113,7 @@ export class BotRuntime {
     const context: BotContext = {
       api: this.api,
       signal: this.lifecycle.signal,
+      ...(this.store ? { store: this.store } : {}),
     };
     this.queue = new DurableQueue(
       config.queueCapacity,
@@ -82,7 +122,6 @@ export class BotRuntime {
       {
         spoolPath: config.spoolPath,
         deadLetterPath: config.deadLetterPath,
-        middleware,
       },
       this.metrics,
     );
@@ -91,6 +130,31 @@ export class BotRuntime {
 
   async start(): Promise<void> {
     await this.queue.replay();
+    if (this.coordination?.sharedQueue) {
+      const memberTtlMs = this.coordination.memberTtlMs ?? 30_000;
+      const heartbeatMs = this.coordination.heartbeatIntervalMs ?? 10_000;
+      const drainMs = this.coordination.sharedQueueDrainIntervalMs ?? 100;
+      const claimTtlMs = this.coordination.sharedQueueClaimTtlMs ?? 30_000;
+      if (
+        heartbeatMs <= 0 ||
+        memberTtlMs <= heartbeatMs ||
+        drainMs <= 0 ||
+        claimTtlMs <= 0
+      )
+        throw new Error("invalid shared queue runtime intervals");
+      const coordinator = new ClusterCoordinator(
+        this.coordination.nodeId,
+        this.coordination.backend,
+        memberTtlMs,
+      );
+      await coordinator.heartbeat();
+      this.sharedQueue = new SharedUpdateQueue(
+        coordinator,
+        this.coordination.sharedQueue,
+      );
+      this.sharedHealthy = true;
+      this.sharedTransfer = this.runSharedTransfer();
+    }
     this.queue.start(Math.min(configuredWorkers(this.config.workers), 9));
     const requestHandler = this.requestHandler();
     this.server = this.config.tls
@@ -114,22 +178,36 @@ export class BotRuntime {
         resolve,
       );
     });
+    if (this.config.tls?.reloadIntervalMs)
+      this.tlsReloader = await TlsCertificateReloader.start(
+        this.server as import("node:https").Server,
+        this.config.tls,
+        this.config.tls.reloadIntervalMs,
+      );
     if (this.config.polling?.enabled)
-      this.poller = this.coordination
-        ? runWithLease(
-            this.coordination,
-            (signal) => this.poll(signal),
-            this.lifecycle.signal,
-          )
-        : this.poll(this.lifecycle.signal);
+      this.poller = (
+        this.coordination
+          ? runWithLease(
+              this.coordination,
+              (signal) => this.poll(signal),
+              this.lifecycle.signal,
+            )
+          : this.poll(this.lifecycle.signal)
+      ).catch((error) => {
+        this.pollerReady = false;
+        this.pollerError = errorMessage(error);
+        this.metrics.pollingErrors++;
+      });
     await this.hooks.onStart?.();
   }
 
   async stop(): Promise<void> {
     if (this.stopping) return;
     this.stopping = true;
+    this.tlsReloader?.stop();
     this.lifecycle.abort();
     this.api.close();
+    await this.sharedTransfer;
     await this.hooks.onStop?.();
     await new Promise<void>((resolve) => {
       if (!this.server) resolve();
@@ -137,6 +215,11 @@ export class BotRuntime {
     });
     await this.poller;
     await this.queue.stop();
+    if (this.closeStoreOnStop) await this.store?.close?.();
+  }
+
+  get address(): ReturnType<Server["address"]> {
+    return this.server?.address() ?? null;
   }
 
   private requestHandler() {
@@ -148,63 +231,265 @@ export class BotRuntime {
       if (path === this.config.healthPath)
         return respond(res, 200, { status: "ok" });
       if (path === this.config.readyPath)
-        return respond(res, this.stopping ? 503 : 200, {
-          ready: !this.stopping,
-          queueDepth: this.metrics.queueDepth,
-        });
+        return respond(
+          res,
+          this.stopping || !this.pollerReady || !this.sharedHealthy ? 503 : 200,
+          {
+            ready: !this.stopping && this.pollerReady && this.sharedHealthy,
+            queueDepth: this.metrics.queueDepth,
+            ...((this.pollerError ?? this.sharedQueueError)
+              ? { error: this.pollerError ?? this.sharedQueueError }
+              : {}),
+          },
+        );
       if (path === this.config.metricsPath)
         return respond(
           res,
           200,
-          `ll_ts_updates_received ${this.metrics.received}\nll_ts_updates_processed ${this.metrics.processed}\nll_ts_updates_failed ${this.metrics.failed}\nll_ts_updates_retried ${this.metrics.retried}\nll_ts_updates_dead_lettered ${this.metrics.deadLettered}\nll_ts_queue_depth ${this.metrics.queueDepth}\nll_ts_telegram_requests ${this.metrics.telegramRequests}\nll_ts_telegram_errors ${this.metrics.telegramErrors}\n`,
+          `ll_ts_updates_received ${this.metrics.received}\nll_ts_updates_processed ${this.metrics.processed}\nll_ts_updates_failed ${this.metrics.failed}\nll_ts_updates_retried ${this.metrics.retried}\nll_ts_updates_dead_lettered ${this.metrics.deadLettered}\n# TYPE ll_ts_queue_depth gauge\nll_ts_queue_depth ${this.metrics.queueDepth}\n# TYPE ll_ts_queue_inflight gauge\nll_ts_queue_inflight ${this.metrics.queueInflight}\n# TYPE ll_ts_queue_spool_bytes gauge\nll_ts_queue_spool_bytes ${this.metrics.queueSpoolBytes}\n# TYPE ll_ts_queue_durable gauge\nll_ts_queue_durable ${this.config.spoolPath ? 1 : 0}\n# TYPE ll_ts_uptime_seconds gauge\nll_ts_uptime_seconds ${Math.max(0, (Date.now() - this.startedAt) / 1000).toFixed(3)}\nll_ts_telegram_requests ${this.metrics.telegramRequests}\nll_ts_telegram_errors ${this.metrics.telegramErrors}\nll_ts_webhook_accepted_total ${this.metrics.webhookAccepted}\nll_ts_webhook_rejected_total ${this.metrics.webhookRejected}\nll_ts_polling_requests_total ${this.metrics.pollingRequests}\nll_ts_polling_errors_total ${this.metrics.pollingErrors}\nll_ts_shared_queue_errors_total ${this.metrics.sharedQueueErrors}\nll_ts_policy_rejected_total ${this.metrics.policyRejected}\nll_ts_policy_errors_total ${this.metrics.policyErrors}\nll_ts_queue_rejected_total ${this.metrics.queueRejected}\nll_ts_queue_enqueued_total ${this.metrics.queueEnqueued}\nll_ts_webhook_dedup_evictions_total ${this.metrics.dedupEvictions}\n`,
           "text/plain; version=0.0.4",
         );
       if (path !== this.config.webhookPath || req.method !== "POST")
         return respond(res, 404, { error: "not found" });
-      if (!this.config.webhookSecret)
+      if (
+        this.config.rejectWebhookUpdates ??
+        Boolean(this.config.polling?.enabled)
+      ) {
+        this.metrics.webhookRejected++;
+        return respond(res, 404, { error: "not found" });
+      }
+      if (!this.config.webhookSecret) {
+        this.metrics.webhookRejected++;
         return respond(res, 500, { error: "webhook secret is not configured" });
+      }
       const providedSecret = req.headers["x-telegram-bot-api-secret-token"];
       if (
         typeof providedSecret !== "string" ||
         !constantTimeEqual(providedSecret, this.config.webhookSecret)
-      )
+      ) {
+        this.metrics.webhookRejected++;
         return respond(res, 403, { error: "forbidden" });
+      }
       let body = "";
       let bodyBytes = 0;
       let tooLarge = false;
+      const bodyLimit = this.config.webhookBodyLimitBytes ?? 4 * 1024 * 1024;
       req.setEncoding("utf8");
       req.on("data", (chunk) => {
         bodyBytes += Buffer.byteLength(chunk, "utf8");
-        if (bodyBytes > 2 * 1024 * 1024) {
+        if (bodyBytes > bodyLimit) {
           tooLarge = true;
           body = "";
         } else if (!tooLarge) body += chunk;
       });
       req.on("end", async () => {
-        if (tooLarge) return respond(res, 413, { error: "payload too large" });
+        if (tooLarge) {
+          this.metrics.webhookRejected++;
+          return respond(res, 413, { error: "payload too large" });
+        }
+        let update: TelegramUpdate;
         try {
-          const update = JSON.parse(body) as TelegramUpdate;
+          update = JSON.parse(body) as TelegramUpdate;
           if (
             !update ||
             typeof update !== "object" ||
             Array.isArray(update) ||
             !Number.isSafeInteger(update.update_id) ||
-            update.update_id < 0 ||
+            update.update_id <= 0 ||
             !hasTelegramUpdatePayload(update)
           )
             throw new Error("invalid update_id");
-          if (!(await this.queue.push(update)))
-            return respond(res, 429, { error: "queue full" });
+        } catch {
+          this.metrics.webhookRejected++;
+          respond(res, 400, { error: "invalid update" });
+          return;
+        }
+        const admission = await this.applyAdmissionMiddleware(update);
+        if (!admission.allow) {
+          this.metrics.webhookRejected++;
+          const status = admission.reason?.includes("rate")
+            ? 429
+            : admission.reason?.includes("failed")
+              ? 500
+              : 403;
+          respond(res, status, {
+            error: admission.reason ?? "update rejected by middleware",
+          });
+          return;
+        }
+        update = admission.update;
+        const reservation = this.deduplicator?.reserve(update.update_id);
+        if (reservation && !reservation.accepted) {
+          this.metrics.webhookRejected++;
+          respond(res, 503, { error: "update enqueue in progress" });
+          return;
+        }
+        if (reservation?.committed) {
+          this.metrics.webhookRejected++;
+          respond(res, 202, { accepted: true, duplicate: true });
+          return;
+        }
+        try {
+          if (!(await this.enqueueUpdate(update, admission.tags))) {
+            this.deduplicator?.forget(update.update_id);
+            this.metrics.webhookRejected++;
+            respond(res, 503, { error: "queue full" });
+            return;
+          }
+          this.deduplicator?.commit(update.update_id);
+          this.metrics.webhookAccepted++;
           respond(res, 202, { accepted: true });
         } catch {
-          respond(res, 400, { error: "invalid update" });
+          this.deduplicator?.forget(update.update_id);
+          this.metrics.webhookRejected++;
+          respond(res, 500, { error: "update admission failed" });
         }
       });
     };
   }
 
+  private async enqueueUpdate(
+    update: TelegramUpdate,
+    tags?: readonly string[],
+  ): Promise<boolean> {
+    if (!this.sharedQueue) return this.queue.push(update, tags);
+    if (!this.sharedHealthy)
+      throw new Error("shared queue membership unavailable");
+    return this.sharedQueue.enqueue(
+      `telegram-enqueue-${randomUUID()}`,
+      `telegram-update:${update.update_id}`,
+      { update, tags: tags ? [...tags] : undefined },
+    );
+  }
+
+  private async runSharedTransfer(): Promise<void> {
+    const signal = this.lifecycle.signal;
+    const shared = this.sharedQueue!;
+    const heartbeatMs = this.coordination?.heartbeatIntervalMs ?? 10_000;
+    const claimTtlMs = this.coordination?.sharedQueueClaimTtlMs ?? 30_000;
+    const drainMs = this.coordination?.sharedQueueDrainIntervalMs ?? 100;
+    let nextHeartbeat = Date.now() + heartbeatMs;
+    let backoff = 100;
+    while (!signal.aborted) {
+      try {
+        const now = Date.now();
+        if (now >= nextHeartbeat) {
+          await this.coordination!.backend.heartbeat({
+            nodeId: this.coordination!.nodeId,
+            lastSeenAt: now,
+          });
+          this.sharedHealthy = true;
+          nextHeartbeat = now + heartbeatMs;
+        }
+        const items = await shared.claim(now, claimTtlMs, 100);
+        for (const item of items) {
+          const payload = item.payload as {
+            update?: TelegramUpdate;
+            tags?: string[];
+          };
+          try {
+            if (
+              !payload?.update ||
+              !(await this.queue.push(payload.update, payload.tags))
+            ) {
+              await shared.nack(item);
+              continue;
+            }
+            if (!(await shared.ack(item)))
+              throw new Error("shared queue acknowledgement failed");
+          } catch (error) {
+            await shared.nack(item);
+            throw error;
+          }
+        }
+        this.sharedHealthy = true;
+        this.sharedQueueError = undefined;
+        backoff = 100;
+        await abortableDelay(drainMs, signal);
+      } catch (error) {
+        if (signal.aborted) break;
+        this.sharedHealthy = false;
+        this.sharedQueueError = `shared queue unavailable: ${errorMessage(error)}`;
+        this.metrics.sharedQueueErrors++;
+        await abortableDelay(backoff, signal);
+        backoff = Math.min(30_000, backoff * 2);
+      }
+    }
+  }
+
+  private async applyAdmissionMiddleware(update: TelegramUpdate): Promise<{
+    allow: boolean;
+    update: TelegramUpdate;
+    tags?: string[];
+    reason?: string;
+  }> {
+    if (!this.middleware) return { allow: true, update };
+    let result: Awaited<ReturnType<UpdateMiddleware>>;
+    try {
+      result = await this.middleware(update, {
+        api: this.api,
+        signal: this.lifecycle.signal,
+      });
+    } catch {
+      this.metrics.policyErrors++;
+      return { allow: false, update, reason: "middleware failed" };
+    }
+    if (typeof result === "boolean") {
+      if (!result) this.metrics.policyRejected++;
+      return {
+        allow: result,
+        update,
+        ...(result ? {} : { reason: "middleware denied" }),
+      };
+    }
+    if (result === undefined) return { allow: true, update };
+    if (
+      typeof result !== "object" ||
+      result === null ||
+      Array.isArray(result) ||
+      (result.allow !== undefined && typeof result.allow !== "boolean")
+    ) {
+      this.metrics.policyErrors++;
+      return { allow: false, update, reason: "invalid middleware decision" };
+    }
+    const transformed = result.update ?? update;
+    if (
+      !transformed ||
+      typeof transformed !== "object" ||
+      Array.isArray(transformed) ||
+      transformed.update_id !== update.update_id
+    ) {
+      this.metrics.policyErrors++;
+      return { allow: false, update, reason: "middleware changed update_id" };
+    }
+    const tags = Array.isArray(result.tags)
+      ? result.tags
+          .slice(0, 16)
+          .map((tag) => String(tag).slice(0, 64))
+          .filter(Boolean)
+      : undefined;
+    const allow = result.allow !== false;
+    if (!allow) this.metrics.policyRejected++;
+    return {
+      allow,
+      update: transformed,
+      ...(tags?.length ? { tags } : {}),
+      ...(typeof result.reason === "string"
+        ? { reason: result.reason.slice(0, 256) }
+        : {}),
+    };
+  }
+
   private async poll(signal: AbortSignal): Promise<void> {
-    const state = await this.loadPollingState();
+    let state: PollingState;
+    try {
+      state = await this.loadPollingState();
+    } catch (error) {
+      this.pollerReady = false;
+      this.pollerError = errorMessage(error);
+      this.metrics.pollingErrors++;
+      return;
+    }
     const timeoutSeconds = Math.max(
       0,
       Math.min(
@@ -222,10 +507,12 @@ export class BotRuntime {
     while (!signal.aborted) {
       try {
         if (!state.pending.length) {
+          this.metrics.pollingRequests++;
           const updates = await this.api.getUpdates<TelegramUpdate[]>(
             {
               offset: state.nextOffset || undefined,
               timeout: timeoutSeconds,
+              limit: this.config.polling?.limit,
               allowed_updates: [],
             },
             signal,
@@ -248,7 +535,16 @@ export class BotRuntime {
         }
         let admittedOffset = state.nextOffset;
         while (state.pending.length && !signal.aborted) {
-          if (!(await this.queue.push(state.pending[0]))) {
+          const update = state.pending[0]!;
+          const admission = await this.applyAdmissionMiddleware(update);
+          if (!admission.allow) {
+            state.pending.shift();
+            admittedOffset = Math.max(admittedOffset, update.update_id + 1);
+            continue;
+          }
+          if (!(await this.enqueueUpdate(admission.update, admission.tags))) {
+            this.pollerReady = false;
+            this.pollerError = "polling queue is full";
             await abortableDelay(25, signal);
             continue;
           }
@@ -260,10 +556,16 @@ export class BotRuntime {
           await this.savePollingState(admittedOffset);
           state.nextOffset = admittedOffset;
         }
+        this.pollerReady = true;
+        this.pollerError = undefined;
         backoffMs = minimumBackoffMs;
       } catch (error) {
-        if (!signal.aborted) await abortableDelay(backoffMs, signal);
-        else if (!(error instanceof Error && error.name === "AbortError"))
+        if (!signal.aborted) {
+          this.metrics.pollingErrors++;
+          this.pollerReady = false;
+          this.pollerError = errorMessage(error);
+          await abortableDelay(backoffMs, signal);
+        } else if (!(error instanceof Error && error.name === "AbortError"))
           break;
         backoffMs = Math.min(maximumBackoffMs, backoffMs * 2);
       }
@@ -274,11 +576,30 @@ export class BotRuntime {
     const path = this.config.polling?.offsetPath;
     if (!path) return { nextOffset: 0, pending: [] };
     try {
-      const value = Number.parseInt((await readFile(path, "utf8")).trim(), 10);
-      return {
-        nextOffset: Number.isSafeInteger(value) && value >= 0 ? value : 0,
-        pending: [],
-      };
+      const data = await readFile(path);
+      if (
+        data.length === 20 &&
+        data.subarray(0, 4).toString("ascii") === "LGO1"
+      ) {
+        if (data.readUInt32BE(12) !== crc32Ieee(data.subarray(0, 12)))
+          throw new Error("polling offset checksum mismatch");
+        const rawOffset = data.readBigUInt64BE(4);
+        if (rawOffset > BigInt(Number.MAX_SAFE_INTEGER))
+          throw new Error("polling offset is outside the safe integer range");
+        return { nextOffset: Number(rawOffset), pending: [] };
+      }
+      // Accept strict legacy decimal offsets, then upgrade on the next save.
+      const legacyText = data.toString("utf8");
+      const value = legacyText.trim();
+      if (
+        !Buffer.from(legacyText, "utf8").equals(data) ||
+        !/^(0|[1-9]\d*)$/.test(value)
+      )
+        throw new Error("invalid polling offset format");
+      const nextOffset = Number(value);
+      if (!Number.isSafeInteger(nextOffset))
+        throw new Error("polling offset is outside the safe integer range");
+      return { nextOffset, pending: [] };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT")
         return { nextOffset: 0, pending: [] };
@@ -289,8 +610,28 @@ export class BotRuntime {
   private async savePollingState(nextOffset: number): Promise<void> {
     const path = this.config.polling?.offsetPath;
     if (!path) return;
-    await replaceDurably(path, `${nextOffset}\n`);
+    if (!Number.isSafeInteger(nextOffset) || nextOffset < 0)
+      throw new Error("cannot persist an invalid polling offset");
+    const record = Buffer.alloc(20);
+    record.write("LGO1", 0, "ascii");
+    record.writeBigUInt64BE(BigInt(nextOffset), 4);
+    record.writeUInt32BE(crc32Ieee(record.subarray(0, 12)), 12);
+    await replaceDurably(path, record);
   }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function crc32Ieee(data: Buffer): number {
+  let crc = 0xffffffff;
+  for (const byte of data) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++)
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
 }
 
 function configuredWorkers(value: number) {

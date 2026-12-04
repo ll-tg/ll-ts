@@ -1,6 +1,7 @@
 import type {
   BotContext,
   BotHandler,
+  ExternalStore,
   RuntimeConfig,
   TelegramApi,
   TelegramUpdate,
@@ -9,6 +10,7 @@ import type {
 import { currentApiMethods } from "./schema.js";
 import { configFromEnv } from "./config.js";
 import { BotRuntime, type LifecycleHooks } from "./runtime.js";
+import type { RuntimeCoordination } from "./coordination.js";
 import {
   canonicalMethodAlias,
   expandApiPlaceholders,
@@ -98,6 +100,12 @@ export interface NativeBotOptions {
   hooks?: LifecycleHooks;
   /** Per-update policy/middleware stage applied before route dispatch. */
   middleware?: UpdateMiddleware;
+  /** Optional cluster membership, polling lease, and shared-inbox integration. */
+  coordination?: RuntimeCoordination;
+  /** Optional application store made available as `ctx.store`. */
+  store?: ExternalStore;
+  /** Close an injected store once after the runtime has drained on stop. */
+  closeStoreOnStop?: boolean;
 }
 export type MessageOptions =
   | Record<string, unknown>
@@ -231,6 +239,9 @@ export class NativeBot {
       this.handler(),
       this.options.hooks,
       this.options.middleware,
+      this.options.coordination,
+      this.options.store,
+      this.options.closeStoreOnStop,
     );
     await this.runtime.start();
   }
@@ -243,6 +254,9 @@ export class NativeBot {
   }
   get running(): boolean {
     return Boolean(this.runtime);
+  }
+  get address() {
+    return this.runtime?.address ?? null;
   }
 }
 

@@ -3,6 +3,13 @@ import { configFromEnv } from "./config.js";
 import { currentApiMethods, schemaMethods, type ApiSchema } from "./schema.js";
 import { NativeBot } from "./dsl.js";
 import { assertSafeUpload, expandApiPlaceholders } from "./helpers.js";
+import {
+  containsLocalFileReference,
+  fileReference,
+  fileReferencePath,
+  isLocalFileReference,
+  unwrapFileReferences,
+} from "./file-reference.js";
 import type {
   RuntimeConfig,
   TelegramUpdate,
@@ -318,8 +325,15 @@ function parseValue(raw: string, line: number): unknown {
       fail(line, "malformed JSON value");
     }
   }
-  if (value.startsWith("file(") && value.endsWith(")"))
-    return decodeString(value.slice(5, -1), line);
+  if (value.startsWith("file(") && value.endsWith(")")) {
+    const inner = value.slice(5, -1).trim();
+    const path = inner.startsWith('"') ? decodeString(inner, line) : inner;
+    try {
+      return fileReference(path);
+    } catch (error) {
+      fail(line, String(error));
+    }
+  }
   if (
     (value.startsWith("[") && value.endsWith("]")) ||
     (value.startsWith("{") && value.endsWith("}"))
@@ -619,9 +633,9 @@ function actionCall(
       const first = values[0];
       const second = values[1];
       const isMedia = (value: unknown) =>
-        typeof value === "string" &&
-        (/^(https?:\/\/|file_id:|attach:\/\/)/i.test(value) ||
-          isLocalPath(value));
+        isLocalFileReference(value) ||
+        (typeof value === "string" &&
+          /^(https?:\/\/|file_id:|attach:\/\/|\.\.?\/|\/)/i.test(value));
       if (isMedia(first) && !isMedia(second))
         fail(
           line,
@@ -1264,18 +1278,15 @@ function chatId(update: TelegramUpdate): unknown {
   if (sender?.id !== undefined) return sender.id;
   return undefined;
 }
-function isLocalPath(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    !value.includes("://") &&
-    (/^(?:\.?\.?\/|\/)/.test(value) || value.includes("/"))
-  );
-}
 async function executeApi(
   call: ShortestApiCall,
   update: TelegramUpdate,
   api: {
     call<T = unknown>(
+      method: string,
+      params?: Record<string, unknown>,
+    ): Promise<T>;
+    callForm?<T = unknown>(
       method: string,
       params?: Record<string, unknown>,
     ): Promise<T>;
@@ -1320,26 +1331,30 @@ async function executeApi(
     "sticker",
   ]);
   for (const [key, value] of Object.entries(hydrated)) {
-    if (uploadFields.has(key) && isLocalPath(value)) {
+    const validateLocalUpload = async (candidate: unknown) => {
+      const path = fileReferencePath(candidate);
+      if (path === undefined || !isLocalFileReference(candidate)) return;
       if (!config.fileRoot)
         throw new Error(
-          `local upload ${value} requires a configured LL_TS_FILE_ROOT`,
+          `local upload ${path} requires a configured LL_TS_FILE_ROOT`,
         );
-      await assertSafeUpload(config.fileRoot, value);
-    }
+      await assertSafeUpload(config.fileRoot, path);
+    };
+    if (uploadFields.has(key)) await validateLocalUpload(value);
     if (Array.isArray(value) && key === "media")
       for (const item of value) {
         const media = record(item)?.media;
-        if (isLocalPath(media)) {
-          if (!config.fileRoot)
-            throw new Error(
-              `local upload ${media} requires a configured LL_TS_FILE_ROOT`,
-            );
-          await assertSafeUpload(config.fileRoot, media);
-        }
+        await validateLocalUpload(media);
       }
   }
-  return api.call(call.method, hydrated);
+  if (containsLocalFileReference(hydrated)) {
+    if (!api.callForm)
+      throw new Error(
+        "local file references require an API client with callForm()",
+      );
+    return api.callForm(call.method, hydrated);
+  }
+  return api.call(call.method, unwrapFileReferences(hydrated));
 }
 export function shortestSchemaMethodCount(): number {
   return currentApiMethods().length;

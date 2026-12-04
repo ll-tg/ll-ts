@@ -16,7 +16,12 @@ import type {
   UpdateMiddleware,
 } from "./types.js";
 
-type Entry = { id: string; update: TelegramUpdate; attempts: number };
+type Entry = {
+  id: string;
+  update: TelegramUpdate;
+  attempts: number;
+  middlewareTags?: string[];
+};
 const defaultMetrics = (): Metrics => ({
   received: 0,
   processed: 0,
@@ -24,8 +29,20 @@ const defaultMetrics = (): Metrics => ({
   retried: 0,
   deadLettered: 0,
   queueDepth: 0,
+  queueInflight: 0,
+  queueSpoolBytes: 0,
   telegramRequests: 0,
   telegramErrors: 0,
+  dedupEvictions: 0,
+  webhookAccepted: 0,
+  webhookRejected: 0,
+  pollingRequests: 0,
+  pollingErrors: 0,
+  policyRejected: 0,
+  policyErrors: 0,
+  queueRejected: 0,
+  queueEnqueued: 0,
+  sharedQueueErrors: 0,
 });
 
 export class DurableQueue {
@@ -76,11 +93,15 @@ export class DurableQueue {
       records = recovered.values;
       if (recovered.validBytes < data.length)
         await truncateDurably(this.opts.spoolPath, recovered.validBytes);
+      this.metrics.queueSpoolBytes = recovered.validBytes;
       for (const parsed of records) {
         const entry: Entry = {
           id: parsed.id ?? `replay-${randomUUID()}`,
           update: parsed.update as TelegramUpdate,
           attempts: parsed.attempts ?? 0,
+          ...(parsed.middlewareTags
+            ? { middlewareTags: parsed.middlewareTags }
+            : {}),
         };
         this.durable.set(entry.id, entry);
         if (Number.isSafeInteger(entry.update?.update_id))
@@ -90,19 +111,25 @@ export class DurableQueue {
       this.fillFromReplay();
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      this.metrics.queueSpoolBytes = 0;
     }
     this.updateDepth();
   }
 
-  async push(update: TelegramUpdate): Promise<boolean> {
+  async push(
+    update: TelegramUpdate,
+    middlewareTags?: readonly string[],
+  ): Promise<boolean> {
     if (!Number.isSafeInteger(update?.update_id) || update.update_id < 0)
       return false;
     if (this.updateIds.has(update.update_id)) return true;
     if (
       this.items.length + this.replayBacklog.length + this.inFlight >=
       this.capacity
-    )
+    ) {
+      this.metrics.queueRejected++;
       return false;
+    }
     this.updateIds.add(update.update_id);
     while (this.updateIds.size > 100_000)
       this.updateIds.delete(this.updateIds.values().next().value!);
@@ -110,20 +137,32 @@ export class DurableQueue {
       id: `update-${randomUUID()}`,
       update,
       attempts: 0,
+      ...(middlewareTags?.length
+        ? {
+            middlewareTags: middlewareTags
+              .slice(0, 16)
+              .map((tag) => String(tag).slice(0, 64))
+              .filter(Boolean),
+          }
+        : {}),
     };
     if (this.opts.spoolPath)
       try {
+        const frame = encodeFrame(entry);
         await this.enqueuePersistence(async () => {
-          await appendDurably(this.opts.spoolPath!, encodeFrame(entry));
+          await appendDurably(this.opts.spoolPath!, frame);
           this.durable.set(entry.id, entry);
+          this.metrics.queueSpoolBytes += frame.length;
         });
       } catch (error) {
         this.updateIds.delete(update.update_id);
+        this.metrics.queueRejected++;
         throw error;
       }
     else this.durable.set(entry.id, entry);
     this.items.push(entry);
     this.metrics.received++;
+    this.metrics.queueEnqueued++;
     this.updateDepth();
     this.wakeAll();
     return true;
@@ -153,6 +192,7 @@ export class DurableQueue {
         continue;
       }
       this.inFlight++;
+      this.updateDepth();
       try {
         const decision = await this.opts.middleware?.(
           entry.update,
@@ -172,7 +212,7 @@ export class DurableQueue {
                 ?.slice(0, 16)
                 .map((tag) => String(tag).slice(0, 64))
                 .filter(Boolean)
-            : undefined;
+            : entry.middlewareTags;
         if (allowed)
           await this.handler(admittedUpdate, {
             ...this.context,
@@ -248,6 +288,7 @@ export class DurableQueue {
         remaining.map((value) => encodeFrame(value)),
       );
       await replaceDurably(this.opts.spoolPath!, content);
+      this.metrics.queueSpoolBytes = content.length;
       this.durable.delete(entry.id);
     });
     await this.actionProgress?.ack(entry.update.update_id);
@@ -257,8 +298,8 @@ export class DurableQueue {
     return this.persistence;
   }
   private updateDepth(): void {
-    this.metrics.queueDepth =
-      this.items.length + this.replayBacklog.length + this.inFlight;
+    this.metrics.queueDepth = this.items.length + this.replayBacklog.length;
+    this.metrics.queueInflight = this.inFlight;
   }
   private wakeAll(): void {
     for (const wake of this.waiters) wake();

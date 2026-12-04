@@ -340,6 +340,10 @@ export interface RuntimeCoordination {
   leaseTtlMs?: number;
   heartbeatIntervalMs?: number;
   memberTtlMs?: number;
+  /** Optional durable inbox backend; when omitted runtime admission remains local. */
+  sharedQueue?: SharedQueueBackend;
+  sharedQueueClaimTtlMs?: number;
+  sharedQueueDrainIntervalMs?: number;
 }
 
 /** Runs a long-lived task only while this node holds and can renew its lease. */

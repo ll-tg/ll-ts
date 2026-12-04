@@ -1,9 +1,19 @@
 import type { TelegramApi } from "./types.js";
-import { currentApiMethods, type ApiMethod } from "./schema.js";
+import {
+  currentApiMethods,
+  currentApiTypes,
+  type ApiMethod,
+  type ApiTypeDescriptor,
+} from "./schema.js";
 import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { assertSafeUpload } from "./helpers.js";
 import { validateSemantics } from "./semantics.js";
+import {
+  fileReferencePath,
+  isLocalFileReference,
+  unwrapFileReferences,
+} from "./file-reference.js";
 import { RequestRateLimiter } from "./rate-limit.js";
 
 /** Indicates local validation/preparation failed before HTTP dispatch began. */
@@ -28,9 +38,12 @@ export class TelegramApiError extends Error {
 }
 
 export function canonicalMethod(method: string): string {
-  return method.replace(/_([a-z])/g, (_, letter: string) =>
+  const canonical = method.replace(/_([a-z])/g, (_, letter: string) =>
     letter.toUpperCase(),
   );
+  if (canonical === "kickChatMember") return "banChatMember";
+  if (canonical === "getChatMembersCount") return "getChatMemberCount";
+  return canonical;
 }
 
 function isValidMethod(method: string): boolean {
@@ -74,38 +87,102 @@ export function normalizeTelegramCompatibility(value: unknown): unknown {
 
 type RequestMode = "json" | "form" | "get";
 
-function schemaTypeMatches(value: unknown, type: string): boolean {
-  const normalized = type.toLowerCase();
-  if (normalized.includes("integer"))
+function schemaTypeMatches(
+  value: unknown,
+  type: string,
+  types: ReadonlyMap<string, ApiTypeDescriptor>,
+  depth = 0,
+  allowUnknownObjectFields = false,
+): boolean {
+  if (depth > 32) return false;
+  const normalizedType = type.trim();
+  const arrayPrefix = "Array of ";
+  if (normalizedType.startsWith(arrayPrefix))
+    return (
+      Array.isArray(value) &&
+      value.every((item) =>
+        schemaTypeMatches(
+          item,
+          normalizedType.slice(arrayPrefix.length),
+          types,
+          depth + 1,
+          allowUnknownObjectFields,
+        ),
+      )
+    );
+  const normalized = normalizedType.toLowerCase();
+  if (normalized === "integer")
     return typeof value === "number" && Number.isInteger(value);
-  if (normalized.includes("float") || normalized.includes("number"))
+  if (normalized === "float" || normalized === "number")
     return typeof value === "number" && Number.isFinite(value);
-  if (normalized.includes("boolean")) return typeof value === "boolean";
-  if (normalized === "string" || normalized.includes("string"))
-    return typeof value === "string";
-  if (normalized.startsWith("array of ")) return Array.isArray(value);
+  if (normalized === "boolean") return typeof value === "boolean";
+  if (normalized === "string") return typeof value === "string";
+  if (normalized === "true") return value === true;
   if (normalized.includes("inputfile"))
     return (
       typeof value === "string" || (typeof value === "object" && value !== null)
     );
-  if (
-    normalized.includes("object") ||
-    normalized.includes("markup") ||
-    normalized.includes("entity") ||
-    normalized.includes("media") ||
-    normalized.includes("option") ||
-    normalized.includes("result") ||
-    normalized.includes("chatpermissions") ||
-    normalized.includes("reactiontype")
-  )
+  const descriptor = types.get(normalizedType);
+  if (descriptor?.subtypes.length) {
+    return (
+      typeof value === "object" &&
+      value !== null &&
+      !Array.isArray(value) &&
+      descriptor.subtypes.some((subtype) =>
+        schemaTypeMatches(
+          value,
+          subtype,
+          types,
+          depth + 1,
+          allowUnknownObjectFields,
+        ),
+      )
+    );
+  }
+  if (descriptor?.fields !== null && descriptor?.fields !== undefined) {
+    if (typeof value !== "object" || value === null || Array.isArray(value))
+      return false;
+    const object = value as Record<string, unknown>;
+    const fields = new Map(
+      descriptor.fields.map((field) => [field.name, field]),
+    );
+    if (
+      !allowUnknownObjectFields &&
+      Object.keys(object).some((key) => !fields.has(key))
+    )
+      return false;
+    return descriptor.fields.every((field) => {
+      const fieldValue = object[field.name];
+      if (field.required && (fieldValue === undefined || fieldValue === null))
+        return false;
+      return (
+        fieldValue === undefined ||
+        fieldValue === null ||
+        field.types.length === 0 ||
+        field.types.some((fieldType) =>
+          schemaTypeMatches(
+            fieldValue,
+            fieldType,
+            types,
+            depth + 1,
+            allowUnknownObjectFields,
+          ),
+        )
+      );
+    });
+  }
+  if (descriptor?.fields === null)
     return typeof value === "object" && value !== null;
-  return true;
+  if (normalized === "object")
+    return typeof value === "object" && value !== null;
+  return false;
 }
 
 function validateCheckedCall(
   method: string,
   params: Record<string, unknown>,
   catalog: readonly ApiMethod[],
+  types: ReadonlyMap<string, ApiTypeDescriptor>,
 ): void {
   if (catalog.length === 0)
     throw new Error(
@@ -133,7 +210,7 @@ function validateCheckedCall(
       value !== undefined &&
       value !== null &&
       parameter.types.length &&
-      !parameter.types.some((type) => schemaTypeMatches(value, type))
+      !parameter.types.some((type) => schemaTypeMatches(value, type, types))
     )
       throw new TypeError(
         `Invalid type for parameter ${parameter.name} in ${method}`,
@@ -145,6 +222,7 @@ export class TelegramClient implements TelegramApi {
   private readonly controllers = new Set<AbortController>();
   private readonly rateLimiter: RequestRateLimiter;
   private webhookActive = false;
+  private pollingActive = false;
   constructor(
     private readonly token: string,
     private readonly timeoutMs = 30_000,
@@ -181,6 +259,10 @@ export class TelegramClient implements TelegramApi {
       throw new DefinitelyNotSentError(
         "getUpdates cannot be used while a webhook is active",
       );
+    if (canonical === "setWebhook" && this.pollingActive)
+      throw new DefinitelyNotSentError(
+        "setWebhook cannot be used after polling; call deleteWebhook or resetUpdateMode first",
+      );
     const controller = new AbortController();
     const abortRequest = () => controller.abort();
     if (signal?.aborted) controller.abort();
@@ -212,12 +294,27 @@ export class TelegramClient implements TelegramApi {
             }
             const mediaItem = item as Record<string, unknown>;
             const source = mediaItem.media;
-            if (typeof source === "string" && isLocalUploadReference(source)) {
+            const explicitPath = fileReferencePath(source);
+            const uploadPath =
+              explicitPath !== undefined && isLocalFileReference(source)
+                ? explicitPath
+                : explicitPath === undefined &&
+                    typeof source === "string" &&
+                    isLocalUploadReference(source)
+                  ? source
+                  : undefined;
+            if (uploadPath !== undefined) {
               if (!this.fileRoot)
                 throw new DefinitelyNotSentError(
-                  `local upload ${source} requires a configured LL_TS_FILE_ROOT`,
+                  `local upload ${uploadPath} requires a configured LL_TS_FILE_ROOT`,
                 );
-              const path = await assertSafeUpload(this.fileRoot, source);
+              const uploadLimit =
+                canonical === "sendPhoto" ? 10 * 1024 * 1024 : 50 * 1024 * 1024;
+              const path = await assertSafeUpload(
+                this.fileRoot,
+                uploadPath,
+                uploadLimit,
+              );
               const attachment = `file${index}`;
               fields.append(
                 attachment,
@@ -226,30 +323,44 @@ export class TelegramClient implements TelegramApi {
               );
               multipart = true;
               prepared.push({ ...mediaItem, media: `attach://${attachment}` });
-            } else prepared.push(item);
+            } else if (explicitPath !== undefined)
+              prepared.push({ ...mediaItem, media: explicitPath });
+            else prepared.push(item);
           }
           fields.append(key, JSON.stringify(prepared));
         } else if (
-          mediaKeys.has(key) &&
-          typeof value === "string" &&
-          isLocalUploadReference(value)
+          fileReferencePath(value) !== undefined
+            ? isLocalFileReference(value)
+            : mediaKeys.has(key) &&
+              typeof value === "string" &&
+              isLocalUploadReference(value)
         ) {
+          const localPath = fileReferencePath(value) ?? (value as string);
           if (!this.fileRoot)
             throw new DefinitelyNotSentError(
-              `local upload ${value} requires a configured LL_TS_FILE_ROOT`,
+              `local upload ${localPath} requires a configured LL_TS_FILE_ROOT`,
             );
-          const path = await assertSafeUpload(this.fileRoot, value);
+          const uploadLimit =
+            canonical === "sendPhoto" ? 10 * 1024 * 1024 : 50 * 1024 * 1024;
+          const path = await assertSafeUpload(
+            this.fileRoot,
+            localPath,
+            uploadLimit,
+          );
           fields.append(key, new Blob([await readFile(path)]), basename(path));
           multipart = true;
-        } else if (value !== undefined && value !== null)
+        } else if (fileReferencePath(value) !== undefined)
+          fields.append(key, fileReferencePath(value)!);
+        else if (value !== undefined && value !== null)
           fields.append(
             key,
             typeof value === "string" ? value : JSON.stringify(value),
           );
       }
+      const serializedParams = unwrapFileReferences(params);
       const query = new URLSearchParams();
       const form = new URLSearchParams();
-      for (const [key, value] of Object.entries(params)) {
+      for (const [key, value] of Object.entries(serializedParams)) {
         if (value === undefined || value === null) continue;
         const serialized =
           typeof value === "string" ? value : JSON.stringify(value);
@@ -258,7 +369,8 @@ export class TelegramClient implements TelegramApi {
       }
       const endpoint = `https://api.telegram.org/bot${encodeURIComponent(this.token)}/${canonical}`;
       const url = mode === "get" ? `${endpoint}?${query.toString()}` : endpoint;
-      if (mode === "json") body = multipart ? fields : JSON.stringify(params);
+      if (mode === "json")
+        body = multipart ? fields : JSON.stringify(serializedParams);
       else if (mode === "form") body = multipart ? fields : form.toString();
       await this.rateLimiter.wait(controller.signal);
       requestStartedAt = Date.now();
@@ -295,6 +407,8 @@ export class TelegramClient implements TelegramApi {
         );
       if (canonical === "setWebhook") this.webhookActive = Boolean(params.url);
       if (canonical === "deleteWebhook") this.webhookActive = false;
+      if (canonical === "getUpdates") this.pollingActive = true;
+      if (canonical === "deleteWebhook") this.pollingActive = false;
       failed = false;
       return payload.result as T;
     } catch (error) {
@@ -340,12 +454,41 @@ export class TelegramClient implements TelegramApi {
     signal?: AbortSignal,
   ): Promise<T> {
     const canonical = canonicalMethod(method);
-    validateCheckedCall(canonical, params, currentApiMethods());
-    return this.request<T>(canonical, params, signal, "json");
+    const normalized = normalizeTelegramCompatibility(params) as Record<
+      string,
+      unknown
+    >;
+    const catalog = currentApiMethods();
+    const descriptor = catalog.find(
+      (entry) =>
+        entry.name === canonical ||
+        entry.name.toLowerCase() === canonical.toLowerCase(),
+    );
+    const types = currentApiTypes();
+    validateCheckedCall(canonical, normalized, catalog, types);
+    return this.request<unknown>(canonical, normalized, signal, "json").then(
+      (result) => {
+        if (
+          descriptor?.returns?.length &&
+          !descriptor.returns.some((type) =>
+            schemaTypeMatches(result, type, types, 0, true),
+          )
+        )
+          throw new TypeError(
+            `Invalid response type for Telegram method ${canonical}`,
+          );
+        return result as T;
+      },
+    );
   }
   close(): void {
     for (const controller of this.controllers) controller.abort();
     this.controllers.clear();
+  }
+  /** Clear local mode state after an externally managed webhook/polling transition. */
+  resetUpdateMode(): void {
+    this.webhookActive = false;
+    this.pollingActive = false;
   }
   sendMessage<T = unknown>(params: Record<string, unknown> = {}): Promise<T> {
     return this.call<T>("sendMessage", params);

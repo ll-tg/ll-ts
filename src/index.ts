@@ -10,3 +10,7 @@ export * from "./dsl.js";
 export * from "./helpers.js";
 export * from "./shortest.js";
 export * from "./coordination.js";
+export * from "./dedup.js";
+export * from "./file-reference.js";
+export * from "./security.js";
+export * from "./scheduler.js";

@@ -108,7 +108,7 @@ for (let i = 0; i < cliArgs.length; i++) {
   if (value === "--config") {
     configPath = cliArgs[++i];
     if (!configPath)
-      throw new Error("--config requires a JSON configuration path");
+      throw new Error("--config requires a JSON or TOML configuration path");
   } else if (!value.startsWith("--")) positional.push(value);
   else throw new Error(`Unknown option: ${value}`);
 }
@@ -143,7 +143,7 @@ if (entrypoint && /\.tsx?$/.test(entrypoint)) {
     ? await loadConfig(configPath)
     : await loadConfig(entrypoint);
   if (!config.token) {
-    console.error("Set TELEGRAM_BOT_TOKEN or provide a JSON config path.");
+    console.error("Set TELEGRAM_BOT_TOKEN or provide a JSON/TOML config path.");
     process.exit(2);
   }
   const runtime = new BotRuntime(config, async (update, ctx) => {

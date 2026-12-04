@@ -1,9 +1,22 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { appendFile, mkdtemp, rm } from "node:fs/promises";
+import {
+  appendFile,
+  mkdtemp,
+  readFile,
+  rm,
+  truncate,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseShortestSyntax, ShortestSyntaxError } from "../src/shortest.js";
+import { get as httpGet } from "node:http";
+import {
+  createShortestBot,
+  parseShortestSyntax,
+  ShortestSyntaxError,
+} from "../src/shortest.js";
+import { fileReference, fileReferencePath } from "../src/file-reference.js";
 import {
   DEFAULT_SCHEMA_URL,
   fetchSchema,
@@ -20,7 +33,11 @@ import {
   pollOptions,
 } from "../src/helpers.js";
 import { validateSemantics } from "../src/semantics.js";
-import { configFromEnv, validateRuntimeConfig } from "../src/config.js";
+import {
+  configFromEnv,
+  loadConfig,
+  validateRuntimeConfig,
+} from "../src/config.js";
 import { RequestRateLimiter } from "../src/rate-limit.js";
 import {
   createPolicyDecisionApi,
@@ -28,12 +45,27 @@ import {
 } from "../src/middleware.js";
 import { DurableQueue } from "../src/queue.js";
 import { encodeFrame } from "../src/persistence.js";
+import { UpdateDeduplicator } from "../src/dedup.js";
+import { TlsCertificateReloader } from "../src/tls-reload.js";
+import { ACL, AuditLog, createAclMiddleware } from "../src/security.js";
+import { IntervalScheduler } from "../src/scheduler.js";
 import { NativeBot } from "../src/dsl.js";
 import {
   TelegramClient,
   TelegramApiError,
   normalizeTelegramCompatibility,
 } from "../src/telegram.js";
+
+function getHttpText(url: string): Promise<{ status?: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    httpGet(url, (response) => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk: string) => (body += chunk));
+      response.on("end", () => resolve({ status: response.statusCode, body }));
+    }).on("error", reject);
+  });
+}
 
 test("Telegram request limiter spaces concurrent calls in FIFO order", async () => {
   let now = 0;
@@ -55,6 +87,17 @@ test("Telegram request limiter spaces concurrent calls in FIFO order", async () 
 
 test("runtime configuration defaults and validates Telegram request pacing", () => {
   assert.equal(configFromEnv({}).telegramRequestsPerSecond, 30);
+  assert.equal(configFromEnv({}).webhookBodyLimitBytes, 4 * 1024 * 1024);
+  assert.equal(
+    configFromEnv({ LL_TS_WEBHOOK_BODY_LIMIT_BYTES: "4096" })
+      .webhookBodyLimitBytes,
+    4096,
+  );
+  assert.equal(
+    configFromEnv({ LL_TS_REJECT_WEBHOOK_UPDATES: "true" })
+      .rejectWebhookUpdates,
+    true,
+  );
   assert.equal(
     configFromEnv({ LL_TS_TELEGRAM_REQUESTS_PER_SECOND: "12.5" })
       .telegramRequestsPerSecond,
@@ -67,6 +110,212 @@ test("runtime configuration defaults and validates Telegram request pacing", () 
       ),
     /telegramRequestsPerSecond/,
   );
+  assert.throws(
+    () =>
+      validateRuntimeConfig(
+        configFromEnv({ LL_TS_WEBHOOK_BODY_LIMIT_BYTES: "0" }),
+      ),
+    /webhookBodyLimitBytes/,
+  );
+});
+
+test("TLS reload interval is opt-in and bounded", () => {
+  const config = configFromEnv({});
+  assert.equal(config.tls, undefined);
+  const valid = {
+    ...config,
+    tls: { cert: "/cert.pem", key: "/key.pem", reloadIntervalMs: 100 },
+  };
+  assert.doesNotThrow(() => validateRuntimeConfig(valid));
+  for (const reloadIntervalMs of [1, 99, 3_600_001, Number.NaN])
+    assert.throws(
+      () =>
+        validateRuntimeConfig({
+          ...valid,
+          tls: { ...valid.tls, reloadIntervalMs },
+        }),
+      /tls.reloadIntervalMs/,
+    );
+});
+
+test("TLS reload polls both files, preserves active context on failure, then retries", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "lazygram-tls-reload-"));
+  const cert = join(directory, "server-cert.pem");
+  const key = join(directory, "server-key.pem");
+  await writeFile(cert, "initial certificate fixture");
+  await writeFile(key, "initial key fixture");
+  const applied: string[] = [];
+  const reloader = await TlsCertificateReloader.start(
+    {
+      setSecureContext: (options) => {
+        if (String(options.key).includes("invalid"))
+          throw new Error("invalid test key");
+        applied.push(String(options.cert));
+      },
+    },
+    { cert, key },
+    100,
+  );
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 150));
+  try {
+    await writeFile(cert, "replacement certificate fixture");
+    await writeFile(key, "invalid replacement key fixture");
+    await pause();
+    assert.deepEqual(
+      applied,
+      [],
+      "failed update must not replace active context",
+    );
+
+    await writeFile(key, "repaired replacement key fixture");
+    await pause();
+    assert.equal(applied.length, 1);
+    assert.equal(applied[0], "replacement certificate fixture");
+  } finally {
+    reloader.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("runtime configuration validates optional webhook deduplication limits", () => {
+  assert.equal(
+    configFromEnv({ LL_TS_WEBHOOK_DEDUP_DISABLE: "true" }).webhookDedup,
+    false,
+  );
+  assert.deepEqual(
+    configFromEnv({ LL_TS_WEBHOOK_DEDUP_WINDOW_MS: "5000" }).webhookDedup,
+    { windowMs: 5000, maxEntries: 100_000 },
+  );
+  assert.throws(
+    () =>
+      validateRuntimeConfig({
+        token: "test",
+        listenHost: "127.0.0.1",
+        listenPort: 0,
+        webhookPath: "/hook",
+        queueCapacity: 1,
+        workers: 1,
+        healthPath: "/health",
+        readyPath: "/ready",
+        metricsPath: "/metrics",
+        webhookDedup: { maxEntries: 0 },
+      }),
+    /webhookDedup.maxEntries/,
+  );
+});
+
+test("runtime configuration loads TOML values and retains environment defaults", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "lazygram-config-"));
+  const path = join(directory, "runtime.toml");
+  await writeFile(
+    path,
+    [
+      'token = "toml-token"',
+      'listenHost = "127.0.0.1"',
+      "listenPort = 9123",
+      'webhookPath = "/hook"',
+      "queueCapacity = 32",
+      "workers = 3",
+      'healthPath = "/health"',
+      'readyPath = "/ready"',
+      'metricsPath = "/metrics"',
+      "[polling]",
+      "enabled = true",
+      "timeoutSeconds = 20",
+    ].join("\n"),
+  );
+  try {
+    const config = await loadConfig(path);
+    assert.equal(config.token, "toml-token");
+    assert.equal(config.listenPort, 9123);
+    assert.equal(config.workers, 3);
+    assert.equal(config.webhookBodyLimitBytes, 4 * 1024 * 1024);
+    assert.equal(config.polling?.enabled, true);
+    assert.equal(config.polling?.timeoutSeconds, 20);
+    validateRuntimeConfig(config);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("runtime configuration maps supported canonical Go TOML sections", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "lazygram-go-config-"));
+  const path = join(directory, "lazygram.toml");
+  await writeFile(
+    path,
+    [
+      'listen = "127.0.0.1:9124"',
+      "workers = 4",
+      "queue_capacity = 200",
+      'queue_spool_path = "spool.bin"',
+      "[telegram]",
+      'token = "toml-token"',
+      'webhook_path = "/hook"',
+      'mode = "polling"',
+      "polling_limit = 50",
+      "polling_timeout_seconds = 25",
+      'polling_offset_path = "offset.bin"',
+      "[security]",
+      "mtls = true",
+      'cert = "server.pem"',
+      'key = "server.key"',
+      'ca = "root.pem"',
+      'webhook_secret = "test-secret"',
+      "tls_auto_reload = true",
+      "tls_reload_seconds = 45",
+      "[runtime]",
+      'dead_letter_path = "dead.bin"',
+      'metrics_path = "/metrics"',
+    ].join("\n"),
+  );
+  try {
+    const config = await loadConfig(path);
+    assert.equal(config.listenHost, "127.0.0.1");
+    assert.equal(config.listenPort, 9124);
+    assert.equal(config.queueCapacity, 200);
+    assert.equal(config.spoolPath, "spool.bin");
+    assert.equal(config.deadLetterPath, "dead.bin");
+    assert.equal(config.webhookSecret, "test-secret");
+    assert.deepEqual(config.polling, {
+      enabled: true,
+      timeoutSeconds: 25,
+      offsetPath: "offset.bin",
+      limit: 50,
+    });
+    assert.deepEqual(config.tls, {
+      cert: "server.pem",
+      key: "server.key",
+      ca: "root.pem",
+      requestCert: true,
+      reloadIntervalMs: 45_000,
+    });
+    validateRuntimeConfig(config);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("webhook update deduplication reserves, commits, expires, and evicts oldest entries", () => {
+  let now = 0;
+  let evictions = 0;
+  const dedup = new UpdateDeduplicator({
+    now: () => now,
+    windowMs: 10,
+    maxEntries: 2,
+    onEviction: () => evictions++,
+  });
+  assert.deepEqual(dedup.reserve(1), { accepted: true, committed: false });
+  assert.deepEqual(dedup.reserve(1), { accepted: false, committed: false });
+  dedup.commit(1);
+  assert.deepEqual(dedup.reserve(1), { accepted: true, committed: true });
+  assert.deepEqual(dedup.reserve(2), { accepted: true, committed: false });
+  dedup.commit(2);
+  assert.deepEqual(dedup.reserve(3), { accepted: true, committed: false });
+  dedup.commit(3);
+  assert.equal(evictions, 1);
+  assert.deepEqual(dedup.reserve(1), { accepted: true, committed: false });
+  now = 11;
+  assert.deepEqual(dedup.reserve(2), { accepted: true, committed: false });
 });
 
 const methods: ApiMethod[] = [
@@ -224,6 +473,55 @@ test("shortest syntax preserves method-free routes and positional forms", () => 
   });
   assert.equal(program.routes[5]?.action.kind, "api");
   assert.equal(program.routes[6]?.action.kind, "sequence");
+});
+
+test("shortest file() references retain upload semantics through API dispatch", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "lazygram-shortest-file-"));
+  await writeFile(join(directory, "manual.pdf"), "local-test-file");
+  const documentMethod: ApiMethod = {
+    name: "sendDocument",
+    parameters: [
+      { name: "document", required: true, types: ["InputFile", "String"] },
+    ],
+  };
+  const source = '/document file("manual.pdf")';
+  const catalog = [...methods, documentMethod];
+  const program = parseShortestSyntax(source, catalog);
+  const action = program.routes[0]?.action;
+  assert.ok(action?.kind === "api");
+  assert.equal(fileReferencePath(action.call.params.document), "manual.pdf");
+  const dispatched: string[] = [];
+  const bot = createShortestBot(source, {
+    methods: catalog,
+    config: { ...configFromEnv({}), fileRoot: directory },
+  });
+  try {
+    await bot.handler()(
+      {
+        update_id: 77,
+        message: { text: "/document", chat: { id: 123 } },
+      },
+      {
+        api: {
+          call: async () => {
+            throw new Error("explicit local files must use multipart callForm");
+          },
+          callForm: async <T>(
+            method: string,
+            params: Record<string, unknown> = {},
+          ) => {
+            assert.equal(fileReferencePath(params.document), "manual.pdf");
+            dispatched.push(method);
+            return undefined as T;
+          },
+        },
+        signal: new AbortController().signal,
+      },
+    );
+    assert.deepEqual(dispatched, ["sendDocument"]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("poll modifiers map to question-specific formatting and notification fields", () => {
@@ -521,6 +819,113 @@ test("middleware is fail-closed and preserves update identity", async () => {
   );
 });
 
+test("ACL grants are authoritative and an optional policy may only narrow them", async () => {
+  const acl = new ACL();
+  acl.grant("alice", "message.send");
+  let policyCalls = 0;
+  acl.policy = async (_principal, _action, payload) => {
+    policyCalls++;
+    assert.equal(new TextDecoder().decode(payload), '{"update_id":7}');
+    return false;
+  };
+  assert.deepEqual(
+    await acl.checkWithPayloadError(
+      "alice",
+      "message.send",
+      new TextEncoder().encode('{"update_id":7}'),
+    ),
+    [false],
+  );
+  assert.deepEqual(await acl.checkWithError("alice", "message.send"), [true]);
+  assert.equal(
+    policyCalls,
+    1,
+    "simple ACL checks do not invoke payload policy",
+  );
+  assert.deepEqual(await acl.checkWithError("bob", "message.send"), [false]);
+  assert.equal(
+    policyCalls,
+    1,
+    "policy must not grant an absent ACL capability",
+  );
+  assert.deepEqual(
+    acl.audit?.snapshot().map(({ principal, action, decision }) => ({
+      principal,
+      action,
+      decision,
+    })),
+    [
+      { principal: "alice", action: "message.send", decision: "blocked" },
+      { principal: "alice", action: "message.send", decision: "allowed" },
+      { principal: "bob", action: "message.send", decision: "blocked" },
+    ],
+  );
+  assert.equal(acl.revoke("alice", "message.send"), true);
+  assert.equal(acl.revoke("alice", "message.send"), false);
+});
+
+test("AuditLog bounds snapshots, sanitizes TSV fields, and appends records", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "lazygram-audit-"));
+  const path = join(directory, "audit.tsv");
+  const audit = new AuditLog({
+    path,
+    maxEntries: 2,
+    now: () => new Date("2026-01-02T03:04:05.000Z"),
+  });
+  try {
+    await audit.record("first", "read", "allowed");
+    await audit.record("sec\t ond", "send\nmessage", "blocked");
+    await audit.record("third", "delete", "allowed");
+    assert.deepEqual(
+      audit.snapshot().map((entry) => entry.principal),
+      ["sec  ond", "third"],
+    );
+    const persisted = await readFile(path, "utf8");
+    assert.equal(persisted.split("\n").length, 4);
+    assert.match(
+      persisted,
+      /sec  ond\tsend message\tblocked\t2026-01-02T03:04:05.000Z/,
+    );
+    assert.equal(persisted.includes("send\nmessage"), false);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("ACL audit persistence failures deny access and the middleware adapter fails closed", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "lazygram-acl-fail-"));
+  const acl = new ACL();
+  acl.grant("alice", "telegram.update");
+  acl.audit = new AuditLog({ path: directory });
+  try {
+    const [allowed, error] = await acl.checkWithError(
+      "alice",
+      "telegram.update",
+    );
+    assert.equal(allowed, false);
+    assert.ok(error);
+    assert.equal(await acl.check("alice", "telegram.update"), false);
+    const middleware = createAclMiddleware(acl, {
+      principal: (update) =>
+        (update.message as { from?: { id?: number } })?.from?.id?.toString(),
+      action: () => "telegram.update",
+    });
+    const result = await middleware(
+      { update_id: 9, message: { from: { id: 1 } } },
+      {
+        api: { call: async <T>() => undefined as T },
+        signal: new AbortController().signal,
+      },
+    );
+    assert.deepEqual(result, {
+      allow: false,
+      reason: "ACL denied or audit failed",
+    });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("queue replay truncates an incomplete tail before later durable appends", async () => {
   const directory = await mkdtemp(join(tmpdir(), "lazygram-queue-recovery-"));
   try {
@@ -535,6 +940,10 @@ test("queue replay truncates an incomplete tail before later durable appends", a
       await first.push({ update_id: 1, message: { text: "before crash" } }),
       true,
     );
+    assert.equal(
+      first.stats.queueSpoolBytes,
+      (await readFile(spoolPath)).length,
+    );
     const interruptedEntry = encodeFrame({
       id: "interrupted-write",
       update: { update_id: 2, message: { text: "torn" } },
@@ -545,6 +954,10 @@ test("queue replay truncates an incomplete tail before later durable appends", a
     const recovered = new DurableQueue(4, handler, context, { spoolPath });
     await recovered.replay();
     assert.equal(recovered.stats.queueDepth, 1);
+    assert.equal(
+      recovered.stats.queueSpoolBytes,
+      (await readFile(spoolPath)).length,
+    );
     assert.equal(
       await recovered.push({
         update_id: 3,
@@ -967,6 +1380,428 @@ test("BotRuntime starts polling only after acquiring its configured lease", asyn
   }
 });
 
+test("BotRuntime drops policy-denied poll updates before queue admission", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "lazygram-poll-policy-"));
+  const originalFetch = globalThis.fetch;
+  let firstPoll = true;
+  globalThis.fetch = async (input) => {
+    assert.ok(String(input).includes("/getUpdates"));
+    if (firstPoll) {
+      firstPoll = false;
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          result: [
+            {
+              update_id: 101,
+              message: { message_id: 1, text: "denied" },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response(JSON.stringify({ ok: true, result: [] }), {
+      status: 200,
+    });
+  };
+  const handled: number[] = [];
+  const offsetPath = join(directory, "offset.txt");
+  const runtime = new BotRuntime(
+    {
+      token: "test-token",
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      webhookPath: "/hook",
+      queueCapacity: 10,
+      spoolPath: join(directory, "queue.bin"),
+      workers: 1,
+      healthPath: "/health",
+      readyPath: "/ready",
+      metricsPath: "/metrics",
+      polling: { enabled: true, timeoutSeconds: 0, offsetPath },
+    },
+    (update) => {
+      handled.push(update.update_id);
+    },
+    {},
+    () => ({ allow: false, reason: "unauthorized" }),
+  );
+  try {
+    await runtime.start();
+    let savedOffset = Buffer.alloc(0);
+    for (
+      let tries = 0;
+      tries < 100 &&
+      (savedOffset.length !== 20 || savedOffset.readBigUInt64BE(4) !== 102n);
+      tries++
+    ) {
+      try {
+        savedOffset = await readFile(offsetPath);
+      } catch {
+        // The first offset commit has not been written yet.
+      }
+      if (savedOffset.length !== 20 || savedOffset.readBigUInt64BE(4) !== 102n)
+        await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    assert.equal(savedOffset.length, 20);
+    assert.equal(savedOffset.toString("ascii", 0, 4), "LGO1");
+    assert.equal(savedOffset.readBigUInt64BE(4), 102n);
+    assert.equal(savedOffset.readUInt32BE(12), 0x43e57ca3);
+    assert.deepEqual(handled, []);
+    const address = runtime.address;
+    assert.ok(address && typeof address === "object");
+    const ready = await getHttpText(`http://127.0.0.1:${address.port}/ready`);
+    assert.equal(ready.status, 200);
+    const metrics = await getHttpText(
+      `http://127.0.0.1:${address.port}/metrics`,
+    );
+    assert.match(metrics.body, /ll_ts_polling_requests_total [1-9]\d*\n/);
+    assert.match(metrics.body, /ll_ts_policy_rejected_total 1\n/);
+    assert.match(metrics.body, /ll_ts_queue_enqueued_total 0\n/);
+  } finally {
+    await runtime.stop();
+    globalThis.fetch = originalFetch;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("BotRuntime refuses corrupted polling offsets and reports not ready", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "lazygram-offset-corrupt-"));
+  const originalFetch = globalThis.fetch;
+  let telegramRequests = 0;
+  globalThis.fetch = async () => {
+    telegramRequests++;
+    return new Response(JSON.stringify({ ok: true, result: [] }), {
+      status: 200,
+    });
+  };
+  const offsetPath = join(directory, "offset.txt");
+  const corrupt = Buffer.alloc(20);
+  corrupt.write("LGO1", 0, "ascii");
+  corrupt.writeBigUInt64BE(12n, 4);
+  corrupt.writeUInt32BE(0xee82f4e5, 12);
+  corrupt[11] ^= 1;
+  await writeFile(offsetPath, corrupt);
+  const runtime = new BotRuntime(
+    {
+      token: "test-token",
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      webhookPath: "/hook",
+      queueCapacity: 10,
+      spoolPath: join(directory, "queue.bin"),
+      workers: 1,
+      healthPath: "/health",
+      readyPath: "/ready",
+      metricsPath: "/metrics",
+      polling: { enabled: true, timeoutSeconds: 0, offsetPath },
+    },
+    async () => {},
+  );
+  try {
+    await runtime.start();
+    const address = runtime.address;
+    assert.ok(address && typeof address === "object");
+    let ready: { status?: number; body: string } = { body: "" };
+    for (let tries = 0; tries < 100; tries++) {
+      ready = await getHttpText(`http://127.0.0.1:${address.port}/ready`);
+      if (ready.body.includes("polling offset checksum mismatch")) break;
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    assert.equal(ready.status, 503);
+    assert.match(ready.body, /polling offset checksum mismatch/);
+    assert.equal(telegramRequests, 0);
+    assert.deepEqual(await readFile(offsetPath), corrupt);
+    const metrics = await getHttpText(
+      `http://127.0.0.1:${address.port}/metrics`,
+    );
+    assert.match(metrics.body, /ll_ts_polling_errors_total 1\n/);
+  } finally {
+    await runtime.stop();
+    globalThis.fetch = originalFetch;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("BotRuntime acknowledges duplicate webhook updates without enqueuing twice", async () => {
+  const handled: number[] = [];
+  const runtime = new BotRuntime(
+    {
+      token: "test-token",
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      webhookPath: "/hook",
+      webhookSecret: "test-secret",
+      webhookDedup: { windowMs: 60_000, maxEntries: 1 },
+      queueCapacity: 10,
+      workers: 1,
+      healthPath: "/health",
+      readyPath: "/ready",
+      metricsPath: "/metrics",
+    },
+    async (update) => {
+      handled.push(update.update_id);
+    },
+  );
+  try {
+    await runtime.start();
+    const address = runtime.address;
+    assert.ok(address && typeof address === "object");
+    const endpoint = `http://127.0.0.1:${address.port}/hook`;
+    const send = (updateId: number) =>
+      fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-telegram-bot-api-secret-token": "test-secret",
+        },
+        body: JSON.stringify({
+          update_id: updateId,
+          message: { message_id: 1, text: "hello" },
+        }),
+      });
+    assert.equal((await send(123)).status, 202);
+    const duplicate = await send(123);
+    assert.equal(duplicate.status, 202);
+    assert.deepEqual(await duplicate.json(), {
+      accepted: true,
+      duplicate: true,
+    });
+    assert.equal((await send(124)).status, 202);
+    const metrics = await fetch(`http://127.0.0.1:${address.port}/metrics`);
+    assert.match(
+      await metrics.text(),
+      /ll_ts_webhook_dedup_evictions_total 1\n/,
+    );
+    assert.equal((await send(0)).status, 400);
+    const counterResponse = await fetch(
+      `http://127.0.0.1:${address.port}/metrics`,
+    );
+    const counters = await counterResponse.text();
+    assert.match(counters, /ll_ts_webhook_accepted_total 2\n/);
+    assert.match(counters, /ll_ts_webhook_rejected_total 2\n/);
+    assert.match(counters, /ll_ts_queue_enqueued_total 2\n/);
+    for (let tries = 0; handled.length === 0 && tries < 100; tries++)
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    assert.deepEqual(handled, [123, 124]);
+  } finally {
+    await runtime.stop();
+  }
+});
+
+test("BotRuntime applies webhook middleware before queue admission", async () => {
+  const handled: Array<{ transformed: unknown; tags: readonly string[] }> = [];
+  const runtime = new BotRuntime(
+    {
+      token: "test-token",
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      webhookPath: "/hook",
+      webhookSecret: "test-secret",
+      queueCapacity: 10,
+      workers: 1,
+      healthPath: "/health",
+      readyPath: "/ready",
+      metricsPath: "/metrics",
+    },
+    (update, context) => {
+      handled.push({
+        transformed: update.transformed,
+        tags: context.middlewareTags ?? [],
+      });
+    },
+    {},
+    (update) => {
+      const message = update.message as { text?: string };
+      if (message.text === "deny")
+        return { allow: false, reason: "unauthorized" };
+      return {
+        allow: true,
+        update: { ...update, transformed: true },
+        tags: ["webhook-admitted"],
+      };
+    },
+  );
+  try {
+    await runtime.start();
+    const address = runtime.address;
+    assert.ok(address && typeof address === "object");
+    const endpoint = `http://127.0.0.1:${address.port}/hook`;
+    const send = (updateId: number, text: string) =>
+      fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-telegram-bot-api-secret-token": "test-secret",
+        },
+        body: JSON.stringify({
+          update_id: updateId,
+          message: { message_id: updateId, text },
+        }),
+      });
+    assert.equal((await send(201, "deny")).status, 403);
+    assert.equal((await send(202, "allow")).status, 202);
+    const duplicate = await send(202, "allow");
+    assert.equal(duplicate.status, 202);
+    assert.deepEqual(await duplicate.json(), {
+      accepted: true,
+      duplicate: true,
+    });
+    for (let tries = 0; handled.length === 0 && tries < 100; tries++)
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    assert.deepEqual(handled, [
+      { transformed: true, tags: ["webhook-admitted"] },
+    ]);
+  } finally {
+    await runtime.stop();
+  }
+});
+
+test("BotRuntime rejects webhook updates when configured", async () => {
+  const runtime = new BotRuntime(
+    {
+      token: "test-token",
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      webhookPath: "/hook",
+      rejectWebhookUpdates: true,
+      queueCapacity: 10,
+      workers: 1,
+      healthPath: "/health",
+      readyPath: "/ready",
+      metricsPath: "/metrics",
+    },
+    async () => {},
+  );
+  try {
+    await runtime.start();
+    const address = runtime.address;
+    assert.ok(address && typeof address === "object");
+    const response = await fetch(`http://127.0.0.1:${address.port}/hook`, {
+      method: "POST",
+      body: JSON.stringify({
+        update_id: 123,
+        message: { message_id: 1, text: "ignored" },
+      }),
+    });
+    assert.equal(response.status, 404);
+  } finally {
+    await runtime.stop();
+  }
+});
+
+test("BotRuntime enforces the configured webhook body limit", async () => {
+  const runtime = new BotRuntime(
+    {
+      token: "test-token",
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      webhookPath: "/hook",
+      webhookSecret: "test-secret",
+      webhookBodyLimitBytes: 32,
+      queueCapacity: 10,
+      workers: 1,
+      healthPath: "/health",
+      readyPath: "/ready",
+      metricsPath: "/metrics",
+    },
+    async () => {},
+  );
+  try {
+    await runtime.start();
+    const address = runtime.address;
+    assert.ok(address && typeof address === "object");
+    const response = await fetch(`http://127.0.0.1:${address.port}/hook`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-telegram-bot-api-secret-token": "test-secret",
+      },
+      body: JSON.stringify({
+        update_id: 123,
+        message: { message_id: 1, text: "payload beyond cap" },
+      }),
+    });
+    assert.equal(response.status, 413);
+    const metrics = await fetch(`http://127.0.0.1:${address.port}/metrics`);
+    assert.match(await metrics.text(), /ll_ts_webhook_rejected_total 1\n/);
+  } finally {
+    await runtime.stop();
+  }
+});
+
+test("BotRuntime returns 503 when webhook queue admission is full", async () => {
+  let enteredHandler!: () => void;
+  let releaseHandler!: () => void;
+  const handlerEntered = new Promise<void>((resolve) => {
+    enteredHandler = resolve;
+  });
+  const handlerGate = new Promise<void>((resolve) => {
+    releaseHandler = resolve;
+  });
+  const runtime = new BotRuntime(
+    {
+      token: "test-token",
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      webhookPath: "/hook",
+      webhookSecret: "test-secret",
+      queueCapacity: 1,
+      workers: 1,
+      healthPath: "/health",
+      readyPath: "/ready",
+      metricsPath: "/metrics",
+    },
+    async () => {
+      enteredHandler();
+      await handlerGate;
+    },
+  );
+  try {
+    await runtime.start();
+    const address = runtime.address;
+    assert.ok(address && typeof address === "object");
+    const endpoint = `http://127.0.0.1:${address.port}/hook`;
+    const send = (updateId: number) =>
+      fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-telegram-bot-api-secret-token": "test-secret",
+        },
+        body: JSON.stringify({
+          update_id: updateId,
+          message: { message_id: updateId, text: "hello" },
+        }),
+      });
+    assert.equal((await send(301)).status, 202);
+    await handlerEntered;
+    assert.equal((await send(302)).status, 503);
+    const metrics = await fetch(`http://127.0.0.1:${address.port}/metrics`);
+    const body = await metrics.text();
+    assert.match(body, /ll_ts_queue_rejected_total 1\n/);
+    assert.match(body, /ll_ts_webhook_rejected_total 1\n/);
+    assert.match(body, /ll_ts_queue_enqueued_total 1\n/);
+    assert.match(body, /# TYPE ll_ts_queue_depth gauge\nll_ts_queue_depth 0\n/);
+    assert.match(
+      body,
+      /# TYPE ll_ts_queue_inflight gauge\nll_ts_queue_inflight 1\n/,
+    );
+    assert.match(
+      body,
+      /# TYPE ll_ts_queue_durable gauge\nll_ts_queue_durable 0\n/,
+    );
+    assert.match(
+      body,
+      /# TYPE ll_ts_uptime_seconds gauge\nll_ts_uptime_seconds [0-9.]+\n/,
+    );
+  } finally {
+    releaseHandler();
+    await runtime.stop();
+  }
+});
+
 test("callback payload routes match callback data, not callback IDs", async () => {
   const bot = new NativeBot();
   let handled = 0;
@@ -1025,6 +1860,14 @@ test("TelegramClient rejects getUpdates until an active webhook is removed", asy
     await api.call("deleteWebhook");
     await api.call("getUpdates");
     assert.equal(requests, 3);
+    await assert.rejects(
+      api.call("setWebhook", { url: "https://example.com/next" }),
+      /after polling/,
+    );
+    assert.equal(requests, 3, "polling mode should block webhook registration");
+    await api.call("deleteWebhook");
+    await api.call("setWebhook", { url: "https://example.com/next" });
+    assert.equal(requests, 5);
   } finally {
     api.close();
     globalThis.fetch = originalFetch;
@@ -1062,12 +1905,73 @@ test("TelegramClient rejects local media without a configured file root", async 
   }
 });
 
+test("TelegramClient enforces canonical multipart upload limits before dispatch", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "lazygram-upload-limits-"));
+  const photo = join(directory, "photo.bin");
+  const tooLarge = join(directory, "oversized.bin");
+  await writeFile(photo, new Uint8Array());
+  await truncate(photo, 10 * 1024 * 1024 + 1);
+  await writeFile(tooLarge, new Uint8Array());
+  await truncate(tooLarge, 50 * 1024 * 1024 + 1);
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  let multipartBody: FormData | undefined;
+  let serializedBody = "";
+  globalThis.fetch = async (_input, init) => {
+    requests++;
+    if (init?.body instanceof FormData) multipartBody = init.body;
+    else serializedBody = String(init?.body);
+    return new Response(JSON.stringify({ ok: true, result: true }), {
+      status: 200,
+    });
+  };
+  const api = new TelegramClient(
+    "upload-limit-token",
+    30_000,
+    directory,
+    undefined,
+    1_000_000,
+  );
+  try {
+    await assert.rejects(
+      api.call("sendPhoto", { photo: "./photo.bin" }),
+      /Telegram request was not sent/,
+    );
+    assert.equal(requests, 0);
+    await api.call("sendDocument", { document: "./photo.bin" });
+    assert.equal(requests, 1, "files up to the general 50 MiB limit are sent");
+    await api.call("sendDocument", { document: fileReference("./photo.bin") });
+    assert.equal(requests, 2, "explicit file references use multipart upload");
+    assert.ok(multipartBody?.get("document") instanceof Blob);
+    await api.call("sendDocument", {
+      document: fileReference("file_id:remote-document"),
+    });
+    assert.equal(
+      JSON.parse(serializedBody).document,
+      "file_id:remote-document",
+      "remote file references are unwrapped before JSON serialization",
+    );
+    assert.equal(requests, 3);
+    await assert.rejects(
+      api.call("sendDocument", { document: "./oversized.bin" }),
+      /Telegram request was not sent/,
+    );
+    assert.equal(requests, 3, "oversized files must fail before HTTP dispatch");
+  } finally {
+    api.close();
+    globalThis.fetch = originalFetch;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("TelegramClient normalizes Telegram aliases and rejects ambiguous fields", async () => {
   const originalFetch = globalThis.fetch;
   let requests = 0;
   let body = "";
-  globalThis.fetch = async (_input, init) => {
+  let endpoint = "";
+  globalThis.fetch = async (input, init) => {
     requests++;
+    endpoint = String(input);
     body = String(init?.body);
     return new Response(JSON.stringify({ ok: true, result: true }), {
       status: 200,
@@ -1101,6 +2005,11 @@ test("TelegramClient normalizes Telegram aliases and rejects ambiguous fields", 
       request_id: 7,
     });
 
+    await api.call("kickChatMember", { chat_id: 1, user_id: 2 });
+    assert.ok(endpoint.endsWith("/banChatMember"));
+    await api.call("getChatMembersCount", { chat_id: 1 });
+    assert.ok(endpoint.endsWith("/getChatMemberCount"));
+
     await assert.rejects(
       api.call("sendMessage", {
         chat_id: 1,
@@ -1119,7 +2028,7 @@ test("TelegramClient normalizes Telegram aliases and rejects ambiguous fields", 
       }),
       /duplicate values for aliased field request_users/,
     );
-    assert.equal(requests, 1, "ambiguous aliases must fail before HTTP");
+    assert.equal(requests, 3, "ambiguous aliases must fail before HTTP");
     assert.deepEqual(
       normalizeTelegramCompatibility({
         nested: [{ type: "KeyboardButtonRequestUser" }],
@@ -1286,7 +2195,185 @@ test("schema-checked calls require catalog and validate required, unknown, and b
       text: "hi",
       disable_notification: false,
     });
+    installApiSchema({
+      version: "Bot API 9.0",
+      methods: {
+        sendMessage: {
+          name: "sendMessage",
+          fields: [
+            { name: "chat_id", required: true, types: ["Integer", "String"] },
+            { name: "text", required: true, types: ["UnrecognizedType"] },
+          ],
+        },
+      },
+    });
+    assert.throws(
+      () => api.callChecked("sendMessage", { chat_id: 1, text: "hi" }),
+      /Invalid type for parameter text/,
+    );
     assert.equal(requests, 1, "validation failures must not dispatch");
+  } finally {
+    api.close();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("schema-checked calls recursively validate nested Telegram objects and arrays", async () => {
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests++;
+    return new Response(JSON.stringify({ ok: true, result: true }), {
+      status: 200,
+    });
+  };
+  installApiSchema({
+    version: "Bot API 10.5",
+    methods: {
+      sendMessage: {
+        name: "sendMessage",
+        fields: [
+          { name: "chat_id", required: true, types: ["Integer", "String"] },
+          { name: "text", required: true, types: ["String"] },
+          {
+            name: "reply_markup",
+            required: false,
+            types: ["InlineKeyboardMarkup"],
+          },
+        ],
+      },
+    },
+    types: {
+      InlineKeyboardMarkup: {
+        name: "InlineKeyboardMarkup",
+        fields: [
+          {
+            name: "inline_keyboard",
+            required: true,
+            types: ["Array of Array of InlineKeyboardButton"],
+          },
+        ],
+      },
+      InlineKeyboardButton: {
+        name: "InlineKeyboardButton",
+        fields: [
+          { name: "text", required: true, types: ["String"] },
+          { name: "callback_data", required: false, types: ["String"] },
+          { name: "web_app", required: false, types: ["WebAppInfo"] },
+        ],
+      },
+      WebAppInfo: {
+        name: "WebAppInfo",
+        fields: [{ name: "url", required: true, types: ["String"] }],
+      },
+    },
+  });
+  const api = new TelegramClient(
+    "nested-test-token",
+    30_000,
+    undefined,
+    undefined,
+    1_000_000,
+  );
+  try {
+    await api.callChecked("sendMessage", {
+      chat_id: "@example",
+      text: "Open app",
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "Launch", web_app: { url: "https://example.test/app" } }],
+        ],
+      },
+    });
+    assert.throws(
+      () =>
+        api.callChecked("sendMessage", {
+          chat_id: 1,
+          text: "Invalid button",
+          reply_markup: {
+            inline_keyboard: [[{ callback_data: "missing text" }]],
+          },
+        }),
+      /Invalid type for parameter reply_markup/,
+    );
+    assert.throws(
+      () =>
+        api.callChecked("sendMessage", {
+          chat_id: 1,
+          text: "Unknown field",
+          reply_markup: {
+            inline_keyboard: [[{ text: "Open", undocumented_field: true }]],
+          },
+        }),
+      /Invalid type for parameter reply_markup/,
+    );
+    assert.throws(
+      () =>
+        api.callChecked("sendMessage", {
+          chat_id: 1,
+          text: "Invalid nested value",
+          reply_markup: {
+            inline_keyboard: [[{ text: "Launch", web_app: { url: 42 } }]],
+          },
+        }),
+      /Invalid type for parameter reply_markup/,
+    );
+    assert.equal(requests, 1, "nested validation failures must not dispatch");
+  } finally {
+    api.close();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("schema-checked calls validate declared Telegram response types", async () => {
+  const originalFetch = globalThis.fetch;
+  let result: unknown = {
+    id: 7,
+    is_bot: true,
+    first_name: "Parity",
+    is_premium: true,
+  };
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ ok: true, result }), { status: 200 });
+  installApiSchema({
+    version: "Bot API 10.5",
+    methods: {
+      getMe: {
+        name: "getMe",
+        fields: [],
+        returns: ["User"],
+      },
+    },
+    types: {
+      User: {
+        name: "User",
+        fields: [
+          { name: "id", required: true, types: ["Integer"] },
+          { name: "is_bot", required: true, types: ["Boolean"] },
+          { name: "first_name", required: true, types: ["String"] },
+        ],
+      },
+    },
+  });
+  const api = new TelegramClient(
+    "response-test-token",
+    30_000,
+    undefined,
+    undefined,
+    1_000_000,
+  );
+  try {
+    assert.deepEqual(await api.callChecked("getMe"), {
+      id: 7,
+      is_bot: true,
+      first_name: "Parity",
+      is_premium: true,
+    });
+    result = { id: "7", is_bot: true, first_name: "Parity" };
+    await assert.rejects(
+      api.callChecked("getMe"),
+      /Invalid response type for Telegram method getMe/,
+    );
   } finally {
     api.close();
     globalThis.fetch = originalFetch;
@@ -1330,4 +2417,280 @@ test("Telegram API error description redacts a token and retains structured meta
     api.close();
     globalThis.fetch = originalFetch;
   }
+});
+
+test("BotRuntime transfers shared inbox items into the bounded local queue with tags and nack recovery", async () => {
+  const shared = new MemorySharedQueueBackend();
+  const coordination = new MemoryCoordinationBackend();
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => (releaseFirst = resolve));
+  const handled: Array<{ id: number; tags?: readonly string[] }> = [];
+  const runtime = new BotRuntime(
+    {
+      token: "test-token",
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      webhookPath: "/hook",
+      webhookSecret: "secret",
+      queueCapacity: 1,
+      workers: 1,
+      healthPath: "/health",
+      readyPath: "/ready",
+      metricsPath: "/metrics",
+    },
+    async (update, context) => {
+      handled.push({ id: update.update_id, tags: context.middlewareTags });
+      if (update.update_id === 301) await firstGate;
+    },
+    {},
+    () => ({ allow: true, tags: ["admitted"] }),
+    {
+      backend: coordination,
+      nodeId: "runtime-shared",
+      sharedQueue: shared,
+      heartbeatIntervalMs: 1_000,
+      sharedQueueDrainIntervalMs: 5,
+    },
+  );
+  try {
+    await runtime.start();
+    const address = runtime.address;
+    assert.ok(address && typeof address === "object");
+    const send = (id: number) =>
+      fetch(`http://127.0.0.1:${address.port}/hook`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-telegram-bot-api-secret-token": "secret",
+        },
+        body: JSON.stringify({
+          update_id: id,
+          message: { message_id: id, text: "hello" },
+        }),
+      });
+    assert.equal((await send(301)).status, 202);
+    for (let i = 0; i < 100 && !handled.some((item) => item.id === 301); i++)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual(handled[0], { id: 301, tags: ["admitted"] });
+    assert.equal((await send(302)).status, 202);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.deepEqual(
+      handled.map((item) => item.id),
+      [301],
+    );
+    releaseFirst();
+    for (let i = 0; i < 200 && handled.length < 2; i++)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual(handled, [
+      { id: 301, tags: ["admitted"] },
+      { id: 302, tags: ["admitted"] },
+    ]);
+  } finally {
+    releaseFirst();
+    await runtime.stop();
+  }
+});
+
+test("BotRuntime reports and recovers from shared coordination outages independently of polling", async () => {
+  const coordination = new MemoryCoordinationBackend();
+  const heartbeat = coordination.heartbeat.bind(coordination);
+  let available = true;
+  coordination.heartbeat = async (member) => {
+    if (!available) throw new Error("simulated heartbeat outage");
+    await heartbeat(member);
+  };
+  const runtime = new BotRuntime(
+    {
+      token: "test-token",
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      webhookPath: "/hook",
+      queueCapacity: 10,
+      workers: 1,
+      healthPath: "/health",
+      readyPath: "/ready",
+      metricsPath: "/metrics",
+    },
+    async () => {},
+    {},
+    undefined,
+    {
+      backend: coordination,
+      nodeId: "runtime-health",
+      sharedQueue: new MemorySharedQueueBackend(),
+      heartbeatIntervalMs: 10,
+      memberTtlMs: 1_000,
+      sharedQueueDrainIntervalMs: 5,
+    },
+  );
+  try {
+    await runtime.start();
+    const address = runtime.address;
+    assert.ok(address && typeof address === "object");
+    available = false;
+    let ready: { status?: number; body: string } = { body: "" };
+    for (let tries = 0; tries < 100; tries++) {
+      ready = await getHttpText(`http://127.0.0.1:${address.port}/ready`);
+      if (ready.status === 503) break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(ready.status, 503);
+    assert.match(ready.body, /simulated heartbeat outage/);
+    available = true;
+    for (let tries = 0; tries < 100; tries++) {
+      ready = await getHttpText(`http://127.0.0.1:${address.port}/ready`);
+      if (ready.status === 200) break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(ready.status, 200);
+    const metrics = await getHttpText(
+      `http://127.0.0.1:${address.port}/metrics`,
+    );
+    assert.match(metrics.body, /ll_ts_shared_queue_errors_total [1-9]\d*\n/);
+    assert.match(metrics.body, /ll_ts_polling_errors_total 0\n/);
+  } finally {
+    await runtime.stop();
+  }
+});
+
+test("BotRuntime injects an application store and closes it only when opted in", async () => {
+  let handled!: () => void;
+  const handledOnce = new Promise<void>((resolve) => (handled = resolve));
+  let closed = 0;
+  let storeSignal: AbortSignal | undefined;
+  const store = {
+    get: async <T>(_key: string, signal?: AbortSignal) => {
+      storeSignal = signal;
+      return "stored" as T;
+    },
+    set: async () => {},
+    delete: async () => {},
+    close: async () => {
+      closed++;
+    },
+  };
+  const runtime = new BotRuntime(
+    {
+      token: "test-token",
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      webhookPath: "/hook",
+      webhookSecret: "secret",
+      queueCapacity: 10,
+      workers: 1,
+      healthPath: "/health",
+      readyPath: "/ready",
+      metricsPath: "/metrics",
+    },
+    async (_update, context) => {
+      assert.equal(context.store, store);
+      assert.equal(
+        await context.store!.get("profile", context.signal),
+        "stored",
+      );
+      handled();
+    },
+    {},
+    undefined,
+    undefined,
+    store,
+    true,
+  );
+  try {
+    await runtime.start();
+    const address = runtime.address;
+    assert.ok(address && typeof address === "object");
+    const response = await fetch(`http://127.0.0.1:${address.port}/hook`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-telegram-bot-api-secret-token": "secret",
+      },
+      body: JSON.stringify({
+        update_id: 410,
+        message: { message_id: 410, text: "hello" },
+      }),
+    });
+    assert.equal(response.status, 202);
+    await handledOnce;
+    assert.ok(storeSignal);
+    assert.equal(storeSignal.aborted, false);
+  } finally {
+    await runtime.stop();
+  }
+  assert.equal(closed, 1);
+});
+
+test("NativeBot forwards optional coordination into the shared runtime", async () => {
+  let handled!: (updateId: number) => void;
+  const handledOnce = new Promise<number>((resolve) => (handled = resolve));
+  const bot = new NativeBot({
+    config: {
+      token: "test-token",
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      webhookPath: "/hook",
+      webhookSecret: "secret",
+      queueCapacity: 10,
+      workers: 1,
+      healthPath: "/health",
+      readyPath: "/ready",
+      metricsPath: "/metrics",
+    },
+    coordination: {
+      backend: new MemoryCoordinationBackend(),
+      nodeId: "native-shared",
+      sharedQueue: new MemorySharedQueueBackend(),
+      sharedQueueDrainIntervalMs: 5,
+    },
+  });
+  bot.on("message", (_context, update) => handled(update.update_id));
+  try {
+    await bot.start();
+    const address = bot.address;
+    assert.ok(address && typeof address === "object");
+    const response = await fetch(`http://127.0.0.1:${address.port}/hook`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-telegram-bot-api-secret-token": "secret",
+      },
+      body: JSON.stringify({
+        update_id: 501,
+        message: { message_id: 501, text: "hello" },
+      }),
+    });
+    assert.equal(response.status, 202);
+    assert.equal(await handledOnce, 501);
+  } finally {
+    await bot.stop();
+  }
+});
+
+test("interval scheduler starts once and awaits active work during stop", async () => {
+  const scheduler = new IntervalScheduler();
+  scheduler.add({ everyMs: 0, run: () => assert.fail("invalid task ran") });
+  let calls = 0;
+  let release!: () => void;
+  let began!: () => void;
+  const started = new Promise<void>((resolve) => (began = resolve));
+  const blocker = new Promise<void>((resolve) => (release = resolve));
+  scheduler.add({
+    everyMs: 5,
+    run: async () => {
+      calls++;
+      began();
+      await blocker;
+    },
+  });
+  scheduler.start();
+  scheduler.start();
+  await started;
+  let stopped = false;
+  const stopping = scheduler.stop().then(() => (stopped = true));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(stopped, false);
+  release();
+  await stopping;
+  assert.equal(calls, 1);
 });
