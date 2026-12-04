@@ -28,6 +28,7 @@ import {
 } from "./coordination.js";
 import { UpdateDeduplicator } from "./dedup.js";
 import { TlsCertificateReloader } from "./tls-reload.js";
+import { IntervalScheduler, type ScheduledTask } from "./scheduler.js";
 
 export type LifecycleHooks = {
   onStart?: () => Promise<void> | void;
@@ -76,6 +77,8 @@ export class BotRuntime {
   private sharedHealthy = true;
   private sharedQueueError?: string;
   private sharedTransfer?: Promise<void>;
+  private readonly scheduler = new IntervalScheduler();
+  private schedulerStarted = false;
 
   constructor(
     private readonly config: RuntimeConfig,
@@ -199,6 +202,17 @@ export class BotRuntime {
         this.metrics.pollingErrors++;
       });
     await this.hooks.onStart?.();
+    this.scheduler.start(this.lifecycle.signal);
+    this.schedulerStarted = true;
+  }
+
+  /** Register a process-local repeating task before start(); it follows runtime shutdown. */
+  schedule(task: ScheduledTask): void {
+    if (this.schedulerStarted || this.stopping)
+      throw new Error(
+        "scheduled tasks must be registered before runtime start",
+      );
+    this.scheduler.add(task);
   }
 
   async stop(): Promise<void> {
@@ -206,6 +220,7 @@ export class BotRuntime {
     this.stopping = true;
     this.tlsReloader?.stop();
     this.lifecycle.abort();
+    await this.scheduler.stop();
     this.api.close();
     await this.sharedTransfer;
     await this.hooks.onStop?.();

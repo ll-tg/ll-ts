@@ -7,6 +7,9 @@ export type ScheduledTask = {
 export class IntervalScheduler {
   private readonly tasks: ScheduledTask[] = [];
   private controller?: AbortController;
+  private parentSignal?: AbortSignal;
+  private stopFromParent?: () => void;
+  private stopping?: Promise<void>;
   private timers: ReturnType<typeof setInterval>[] = [];
   private active = new Set<Promise<void>>();
 
@@ -20,7 +23,7 @@ export class IntervalScheduler {
   }
 
   start(parentSignal?: AbortSignal): void {
-    if (this.controller) return;
+    if (this.controller || this.stopping) return;
     const controller = new AbortController();
     this.controller = controller;
     const stopFromParent = () => void this.stop();
@@ -28,6 +31,8 @@ export class IntervalScheduler {
       void this.stop();
       return;
     }
+    this.parentSignal = parentSignal;
+    this.stopFromParent = stopFromParent;
     parentSignal?.addEventListener("abort", stopFromParent, { once: true });
     for (const task of this.tasks) {
       let running = false;
@@ -48,12 +53,23 @@ export class IntervalScheduler {
   }
 
   async stop(): Promise<void> {
+    if (this.stopping) return this.stopping;
     const controller = this.controller;
     if (!controller) return;
     this.controller = undefined;
+    if (this.parentSignal && this.stopFromParent)
+      this.parentSignal.removeEventListener("abort", this.stopFromParent);
+    this.parentSignal = undefined;
+    this.stopFromParent = undefined;
     controller.abort();
     for (const timer of this.timers) clearInterval(timer);
     this.timers = [];
-    await Promise.all([...this.active]);
+    const stopping = Promise.all([...this.active]).then(() => undefined);
+    this.stopping = stopping;
+    try {
+      await stopping;
+    } finally {
+      if (this.stopping === stopping) this.stopping = undefined;
+    }
   }
 }

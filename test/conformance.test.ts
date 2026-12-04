@@ -2683,14 +2683,93 @@ test("interval scheduler starts once and awaits active work during stop", async 
       await blocker;
     },
   });
-  scheduler.start();
+  const parent = new AbortController();
+  scheduler.start(parent.signal);
   scheduler.start();
   await started;
   let stopped = false;
+  parent.abort();
   const stopping = scheduler.stop().then(() => (stopped = true));
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(stopped, false);
   release();
   await stopping;
   assert.equal(calls, 1);
+});
+
+test("BotRuntime owns scheduled task lifecycle and awaits callback shutdown", async () => {
+  let began!: () => void;
+  const started = new Promise<void>((resolve) => (began = resolve));
+  let callbackFinished = false;
+  let taskSignal: AbortSignal | undefined;
+  const runtime = new BotRuntime(
+    {
+      token: "test-token",
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      webhookPath: "/hook",
+      queueCapacity: 10,
+      workers: 1,
+      healthPath: "/health",
+      readyPath: "/ready",
+      metricsPath: "/metrics",
+    },
+    async () => {},
+  );
+  runtime.schedule({
+    everyMs: 5,
+    run: async (signal) => {
+      taskSignal = signal;
+      began();
+      await new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      callbackFinished = true;
+    },
+  });
+  try {
+    await runtime.start();
+    await started;
+    assert.throws(
+      () => runtime.schedule({ everyMs: 1, run: () => {} }),
+      /before runtime start/,
+    );
+    await runtime.stop();
+    assert.equal(taskSignal?.aborted, true);
+    assert.equal(callbackFinished, true);
+  } finally {
+    await runtime.stop();
+  }
+});
+
+test("NativeBot.every forwards callbacks to its managed runtime", async () => {
+  let began!: () => void;
+  const started = new Promise<void>((resolve) => (began = resolve));
+  const bot = new NativeBot({
+    config: {
+      token: "test-token",
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      webhookPath: "/hook",
+      queueCapacity: 10,
+      workers: 1,
+      healthPath: "/health",
+      readyPath: "/ready",
+      metricsPath: "/metrics",
+    },
+  }).every(5, () => began());
+  try {
+    await bot.start();
+    await Promise.race([
+      started,
+      new Promise<never>((_, reject) =>
+        setTimeout(
+          () => reject(new Error("scheduled callback timed out")),
+          1000,
+        ),
+      ),
+    ]);
+  } finally {
+    await bot.stop();
+  }
 });

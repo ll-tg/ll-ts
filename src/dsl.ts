@@ -10,6 +10,7 @@ import type {
 import { currentApiMethods } from "./schema.js";
 import { configFromEnv } from "./config.js";
 import { BotRuntime, type LifecycleHooks } from "./runtime.js";
+import type { ScheduledTask } from "./scheduler.js";
 import type { RuntimeCoordination } from "./coordination.js";
 import {
   canonicalMethodAlias,
@@ -123,6 +124,7 @@ type Route = {
 /** A concise, executable TypeScript-native bot API. The explicit BotRuntime API remains supported. */
 export class NativeBot {
   private readonly routes: Route[] = [];
+  private readonly scheduledTasks: ScheduledTask[] = [];
   private runtime?: BotRuntime;
   private readonly options: NativeBotOptions;
   constructor(options: NativeBotOptions = {}) {
@@ -232,6 +234,14 @@ export class NativeBot {
     };
   }
 
+  /** Register a process-local periodic callback before start(). */
+  every(everyMs: number, run: ScheduledTask["run"]): this {
+    if (this.runtime)
+      throw new Error("scheduled tasks must be registered before bot start");
+    this.scheduledTasks.push({ everyMs, run });
+    return this;
+  }
+
   async start(config = this.options.config ?? configFromEnv()): Promise<void> {
     if (this.runtime) return;
     this.runtime = new BotRuntime(
@@ -243,6 +253,7 @@ export class NativeBot {
       this.options.store,
       this.options.closeStoreOnStop,
     );
+    for (const task of this.scheduledTasks) this.runtime.schedule(task);
     await this.runtime.start();
   }
   async stop(): Promise<void> {
